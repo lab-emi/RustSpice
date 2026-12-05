@@ -1261,6 +1261,7 @@ dependencies = [
  "clap",
  "faer",
  "libc",
+ "rayon",
  "rustspice-backend-cpu",
  "rustspice-backend-cuda-simt",
  "rustspice-backend-cuda-tile",
@@ -1277,7 +1278,9 @@ dependencies = [
 name = "rustspice-core"
 version = "0.1.0"
 dependencies = [
+ "libc",
  "libloading",
+ "rayon",
  "rustc-hash",
  "rustspice-macros",
  "serde",

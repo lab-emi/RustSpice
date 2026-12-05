@@ -15,6 +15,7 @@ path = "src/main.rs"
 [dependencies]
 clap.workspace = true
 faer.workspace = true
+rayon.workspace = true
 rustspice-backend-cpu.workspace = true
 rustspice-backend-cuda-simt.workspace = true
 rustspice-backend-cuda-tile.workspace = true

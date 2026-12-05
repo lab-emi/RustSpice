@@ -45,6 +45,9 @@ enum Commands {
         /// Pre-load one or more OpenVAF-compiled `.osdi` compact model shared libraries (repeatable)
         #[arg(long = "osdi")]
         osdi: Vec<PathBuf>,
+        /// Reuse transient linearizations for smooth OSDI models with no explicit time dependence
+        #[arg(long)]
+        osdi_time_invariant: bool,
         /// Write an ngspice-compatible binary rawfile (one plot per analysis, in execution order)
         #[arg(long)]
         raw: Option<PathBuf>,
@@ -126,6 +129,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             netlist,
             backend,
             osdi,
+            osdi_time_invariant,
             raw,
             stats,
             internal_points,
@@ -136,6 +140,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             max_expanded_cards,
             max_expanded_mib,
         } => {
+            if osdi_time_invariant {
+                // Participate in the OSDI batches on the simulation thread.
+                // A short Newton iteration should not wait for a separate
+                // dispatcher before it can start evaluating its devices.
+                rayon::ThreadPoolBuilder::new()
+                    .use_current_thread()
+                    .build_global()?;
+            }
             let mut limits = ResourceLimits::default();
             if let Some(v) = max_points {
                 limits.max_points = v;
@@ -156,6 +168,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 &netlist,
                 &backend,
                 &osdi,
+                osdi_time_invariant,
                 raw.as_deref(),
                 stats.as_deref(),
                 internal_points,
@@ -584,6 +597,7 @@ fn run_deck(
     netlist: &std::path::Path,
     backend: &str,
     osdi: &[PathBuf],
+    osdi_time_invariant: bool,
     raw: Option<&std::path::Path>,
     stats_path: Option<&std::path::Path>,
     internal_points: bool,
@@ -599,6 +613,7 @@ fn run_deck(
         netlist,
         backend,
         osdi,
+        osdi_time_invariant,
         raw,
         &mut stats,
         internal_points,
@@ -625,6 +640,7 @@ fn run_deck_inner(
     netlist: &std::path::Path,
     backend: &str,
     osdi: &[PathBuf],
+    osdi_time_invariant: bool,
     raw: Option<&std::path::Path>,
     stats: &mut RunStats,
     internal_points: bool,
@@ -633,7 +649,8 @@ fn run_deck_inner(
 ) -> Result<(), Box<dyn std::error::Error>> {
     let backend_arc = select_backend(backend)?;
     let t0 = Instant::now();
-    let parsed = rustspice_core::parse_netlist_file_with_osdi(netlist, limits, osdi)?;
+    let mut parsed = rustspice_core::parse_netlist_file_with_osdi(netlist, limits, osdi)?;
+    parsed.osdi_time_invariant = osdi_time_invariant;
     stats.parse_us = Some(t0.elapsed().as_secs_f64() * 1e6);
     let n_warnings = report_diagnostics(&parsed.diagnostics);
     for r in &parsed.resistors {

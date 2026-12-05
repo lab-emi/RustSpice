@@ -207,7 +207,9 @@ impl NonlinearSolver {
             return Ok((1, 0.0));
         }
 
-        let num_nodes = topo.soa.num_nodes;
+        // A compact model's internal unknowns may represent scaled charges or
+        // currents and have no reason to lie inside the applied voltage rails.
+        let num_nodes = topo.soa.num_nodes - topo.soa.osdi_internal_nodes;
         let v_min = topo
             .soa
             .vsrc_values
@@ -423,17 +425,24 @@ impl NonlinearSolver {
             topo.soa.set_nodeset_clamps(true);
             let guided = self.solve_op_unguided(topo, backend, linear_solver);
             topo.soa.set_nodeset_clamps(false);
-            if let Ok(g) = guided {
-                let mut x = g.solution;
-                Self::sync_device_voltages(topo, &x);
-                if let Ok((iters, res)) = self.solve_in_place(topo, backend, linear_solver, &mut x)
-                {
-                    return Ok(DcOpResult {
-                        solution: x,
-                        iterations: g.iterations + iters,
-                        max_residual: res,
-                    });
+            match guided {
+                Ok(g) => {
+                    let mut x = g.solution;
+                    Self::sync_device_voltages(topo, &x);
+                    match self.solve_in_place(topo, backend, linear_solver, &mut x) {
+                        Ok((iters, res)) => {
+                            return Ok(DcOpResult {
+                                solution: x,
+                                iterations: g.iterations + iters,
+                                max_residual: res,
+                            });
+                        }
+                        Err(e @ SimError::OsdiError(_)) => return Err(e),
+                        Err(_) => {}
+                    }
                 }
+                Err(e @ SimError::OsdiError(_)) => return Err(e),
+                Err(_) => {}
             }
         }
         self.solve_op_unguided(topo, backend, linear_solver)
@@ -448,14 +457,42 @@ impl NonlinearSolver {
     ) -> SimResult<DcOpResult> {
         let dim = topo.soa.mna_dim;
         let mut x = vec![0.0_f64; dim];
+        let soa = &topo.soa;
+        if soa
+            .ic_cond_buf_idx
+            .first()
+            .is_some_and(|&idx| soa.cond_buf[idx as usize] != 0.0)
+        {
+            // Start the constrained operating point at the voltages the deck
+            // already supplies. Large arrays may have hundreds of clamped nodes.
+            for ((&pos, &neg), &value) in soa
+                .vsrc_n_pos
+                .iter()
+                .zip(&soa.vsrc_n_neg)
+                .zip(soa.vsrc_values.iter())
+            {
+                match (pos, neg) {
+                    (pos, 0) if pos > 0 => x[pos - 1] = value,
+                    (0, neg) if neg > 0 => x[neg - 1] = -value,
+                    _ => {}
+                }
+            }
+            for (&node, &value) in soa.ic_nodes.iter().zip(&soa.ic_values) {
+                x[node - 1] = value;
+            }
+        }
         Self::sync_device_voltages(topo, &x);
 
-        if let Ok((iters, res)) = self.solve_in_place(topo, backend, linear_solver, &mut x) {
-            return Ok(DcOpResult {
-                solution: x,
-                iterations: iters,
-                max_residual: res,
-            });
+        match self.solve_in_place(topo, backend, linear_solver, &mut x) {
+            Ok((iters, res)) => {
+                return Ok(DcOpResult {
+                    solution: x,
+                    iterations: iters,
+                    max_residual: res,
+                })
+            }
+            Err(e @ SimError::OsdiError(_)) => return Err(e),
+            Err(_) => {}
         }
 
         if !self.options.enable_homotopy {
@@ -466,8 +503,10 @@ impl NonlinearSolver {
         }
 
         // Homotopy Fallback 1: Gmin Stepping (1e-2 S -> 1e-12 S)
-        if let Ok(res) = self.solve_with_gmin_stepping(topo, backend, linear_solver) {
-            return Ok(res);
+        match self.solve_with_gmin_stepping(topo, backend, linear_solver) {
+            Ok(res) => return Ok(res),
+            Err(e @ SimError::OsdiError(_)) => return Err(e),
+            Err(_) => {}
         }
 
         // Homotopy Fallback 2: Source Stepping (0.1 -> 1.0)
@@ -569,7 +608,7 @@ impl NonlinearSolver {
                 }
                 Err(e) => {
                     ratio = ratio.sqrt();
-                    if ratio > 0.9 {
+                    if matches!(e, SimError::OsdiError(_)) || ratio > 0.9 {
                         topo.soa.gmin = orig_gmin;
                         return Err(e);
                     }
@@ -648,7 +687,7 @@ impl NonlinearSolver {
                 }
                 Err(e) => {
                     ds *= 0.5;
-                    if ds < 1e-4 {
+                    if matches!(e, SimError::OsdiError(_)) || ds < 1e-4 {
                         failure = Some(e);
                         break;
                     }
@@ -801,7 +840,7 @@ impl NonlinearSolver {
                     Ok((iters, _)) => iters,
                     Err(e) => {
                         // Per-point recovery (as for `.op`): restart from zero with gmin / source stepping.
-                        if !self.options.enable_homotopy {
+                        if matches!(e, SimError::OsdiError(_)) || !self.options.enable_homotopy {
                             return Err(e);
                         }
                         match self.solve_op_at_current_sources(topo, backend, linear_solver) {
@@ -809,6 +848,7 @@ impl NonlinearSolver {
                                 x.copy_from_slice(&r.solution);
                                 r.iterations
                             }
+                            Err(fatal @ SimError::OsdiError(_)) => return Err(fatal),
                             Err(_) => return Err(e),
                         }
                     }

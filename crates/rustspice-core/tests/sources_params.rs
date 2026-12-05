@@ -169,6 +169,35 @@ fn global_nodes_nodesets_gmin_and_models_inside_subcircuits() {
 }
 
 #[test]
+fn subcircuit_model_expressions_use_each_instances_parameters() {
+    let netlist = parse(
+        "scoped models\n\
+         X1 a 0 device s=2p\nX2 b 0 device s=3p\n\
+         .subckt device p n\n.param s=1p\n\
+         D1 p n local\n.model local d(is={s})\n.ends\n.op\n",
+    );
+    let first = &netlist.diodes[0].model;
+    let second = &netlist.diodes[1].model;
+    assert_ne!(first, second);
+    assert_eq!(netlist.diode_models[first].is, 2e-12);
+    assert_eq!(netlist.diode_models[second].is, 3e-12);
+}
+
+#[test]
+fn mos_geometry_scale_applies_to_dimensions_and_areas() {
+    let netlist = parse(
+        "layout dimensions\n\
+         .model n nmos\nM1 out in 0 0 n w=4 l=2 ad=3 pd=8\n\
+         .options scale=1u\n.op\n",
+    );
+    let mos = &netlist.mosfets[0];
+    assert_eq!(mos.w, Some(4e-6));
+    assert_eq!(mos.l, Some(2e-6));
+    assert_eq!(mos.geom.pd, Some(8e-6));
+    assert!((mos.geom.ad.unwrap() - 3e-12).abs() < 1e-27);
+}
+
+#[test]
 fn nested_dc_and_temperature_reevaluation() {
     let mut n = parse(
         "t\nV1 a 0 1\nV2 b 0 1\nR1 a 0 1k tc1=0.01\nR2 b 0 1k\n.dc V1 0 2 1 V2 0 1 0.5\n.end\n",

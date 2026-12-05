@@ -442,7 +442,12 @@ fn audit_options(toks: &[&str], params: &FxHashMap<String, f64>, line: usize, si
         let (k, v) = tok.split_once('=').unwrap_or((tok, ""));
         let key = k.to_ascii_lowercase();
         match key.as_str() {
-            "temp" | "tnom" | "gmin" => {
+            "method" if v.eq_ignore_ascii_case("gear") || v.eq_ignore_ascii_case("trap") => {}
+            "method" => sink.fatal(
+                line,
+                format!("`.options {tok}` expects method=trap or method=gear"),
+            ),
+            "temp" | "tnom" | "gmin" | "scale" | "wnflag" => {
                 if parse_spice_number(v, params).is_none() {
                     sink.fatal(line, format!("`.options {tok}`: the value is not a number"));
                 }

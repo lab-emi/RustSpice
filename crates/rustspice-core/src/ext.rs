@@ -8,18 +8,59 @@
 //! solver sets `hist` before every step ([`ExtDevices::set_charge_history`]) and commits the accepted charges
 //! ([`ExtDevices::commit_charges`]).
 
+use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 
 use crate::devices_ext::{
     BehaviorSource, BjtDevice, FetDevice, LosslessTline, LossyTline, SwitchDevice,
 };
 use crate::error::{SimError, SimResult};
+use crate::osdi::OsdiRuntimeDevice;
 use crate::soa::DeviceSoaBuffer;
 
 /// Largest Shockley exponent argument `v / (n Vt)` evaluated with the exact exponential; above it a `C^1` linear
 /// continuation keeps the Jacobian finite and the solver rejects a converged point that still lies there.
 pub const DIODE_EXP_ARG_MAX: f64 = 600.0;
 const DIODE_EXP_SLOPE_MAX: f64 = 3.773_020_300_929_939_7e260; // 600.0_f64.exp()
+const PARALLEL_OSDI_DEVICES: usize = 64;
+
+fn linearize_osdi_group(
+    devices: &mut [OsdiRuntimeDevice],
+    voltages: &[f64],
+    transient: bool,
+    time: f64,
+    a0: f64,
+    gmin: f64,
+) -> SimResult<()> {
+    // Keep a small set of bias points for a group of matching instances.
+    // Several biases are common in an SRAM array even with just one model card.
+    let mut peers = [None; 4];
+    let mut group = None;
+    for i in 0..devices.len() {
+        let (processed, rest) = devices.split_at_mut(i);
+        let device = &mut rest[0];
+        device.set_gmin(gmin);
+        let next_group = device.linearization_group();
+        if next_group != group {
+            peers.fill(None);
+            group = next_group;
+        }
+        let reused = transient && a0 > 0.0 && device.near_linearization(voltages);
+        if !reused
+            && !peers
+                .iter()
+                .flatten()
+                .any(|&p| device.reuse_peer_linearization(&processed[p], voltages))
+        {
+            device.linearize(voltages, transient, time, a0)?;
+        }
+        if group.is_some() {
+            peers.rotate_right(1);
+            peers[0] = Some(i);
+        }
+    }
+    Ok(())
+}
 
 /// `exp(arg)` and its derivative, continued linearly above [`DIODE_EXP_ARG_MAX`]; the flag reports the
 /// continuation.
@@ -561,7 +602,7 @@ pub struct ExtDevices {
     pub ltra: Vec<LossyTline>,
     /// Live OpenVAF OSDI v0.3/v0.4 runtime device instances (non-serializable FFI handles).
     #[serde(skip)]
-    pub osdi: Vec<crate::osdi::OsdiRuntimeDevice>,
+    pub osdi: Vec<OsdiRuntimeDevice>,
 }
 
 impl ExtDevices {
@@ -682,7 +723,7 @@ impl ExtDevices {
     }
 
     /// Starts every charge history and transmission-line history at the solution `x`.
-    pub fn start_charges(&mut self, x: &[f64], vt: f64) {
+    pub fn start_charges(&mut self, x: &[f64], vt: f64) -> SimResult<()> {
         for j in self.junctions.iter_mut().filter(|j| j.stores_charge()) {
             let (q, _) = j.charge_at(j.voltage(x), vt);
             j.charge.start(q);
@@ -713,8 +754,9 @@ impl ExtDevices {
             lt.start(x);
         }
         for d in &mut self.osdi {
-            d.start_charges(x);
+            d.start_charges(x)?;
         }
+        Ok(())
     }
 
     /// Sets the history term of every charge for the companion coefficients `a1`, `a2` of the next step.
@@ -774,8 +816,29 @@ impl ExtDevices {
         (q, c_avg, c)
     }
 
-    /// Commits the charges of the accepted solution `x` of a step with leading coefficient `a0`.
-    pub fn commit_charges(&mut self, x: &[f64], a0: f64, vt: f64) {
+    /// Samples model charge at the converged candidate before checking transient LTE.
+    pub fn refresh_osdi_charges(&mut self, x: &[f64], t: f64) -> SimResult<()> {
+        if self.osdi.len() >= PARALLEL_OSDI_DEVICES {
+            self.osdi
+                .par_iter_mut()
+                .with_min_len(8)
+                .try_for_each(|d| d.refresh_charges(x, t))
+        } else {
+            self.osdi
+                .iter_mut()
+                .try_for_each(|d| d.refresh_charges(x, t))
+        }
+    }
+
+    /// Commits the charges of the accepted solution `x` at time zero.
+    pub fn commit_charges(&mut self, x: &[f64], a0: f64, vt: f64) -> SimResult<()> {
+        self.refresh_osdi_charges(x, 0.0)?;
+        self.commit_sampled_charges(x, a0, vt);
+        Ok(())
+    }
+
+    /// Commits ordinary charges at `x` and an OSDI sample already refreshed at `x`.
+    pub fn commit_sampled_charges(&mut self, x: &[f64], a0: f64, vt: f64) {
         for j in self.junctions.iter_mut().filter(|j| j.stores_charge()) {
             let (q, _) = j.charge_at(j.voltage(x), vt);
             j.charge.commit(q, a0);
@@ -801,12 +864,23 @@ impl ExtDevices {
             f.q_gd.commit(qgd, a0);
         }
         for d in &mut self.osdi {
-            d.commit_charges(x, a0);
+            d.commit_sampled_charges(a0);
         }
     }
 
     /// Calls `f(q, q_n, q_(n-1), q_(n-2), c)` for every charge at the solution `x` (`c`: its capacitance).
     pub fn for_each_charge(&self, x: &[f64], vt: f64, mut f: impl FnMut(f64, f64, f64, f64, f64)) {
+        self.for_each_builtin_charge(x, vt, &mut f);
+        self.for_each_osdi_charge(f);
+    }
+
+    /// Charge histories from built-in models, whose floors are derived from voltage tolerance.
+    pub fn for_each_builtin_charge(
+        &self,
+        x: &[f64],
+        vt: f64,
+        mut f: impl FnMut(f64, f64, f64, f64, f64),
+    ) {
         for j in self.junctions.iter().filter(|j| j.stores_charge()) {
             let (q, c) = j.charge_at(j.voltage(x), vt);
             let s = &j.charge;
@@ -842,6 +916,10 @@ impl ExtDevices {
                 cgd,
             );
         }
+    }
+
+    /// Charge histories returned directly by the OSDI model equations.
+    pub fn for_each_osdi_charge(&self, mut f: impl FnMut(f64, f64, f64, f64, f64)) {
         for d in &self.osdi {
             d.for_each_charge(&mut f);
         }
@@ -913,7 +991,7 @@ impl ExtDevices {
 impl DeviceSoaBuffer {
     /// Evaluates the devices of [`ExtDevices`] at `voltages` into `cond_buf` / `rhs_buf`; returns whether the
     /// junction step limiter changed a junction voltage.
-    pub fn evaluate_ext_devices(&mut self, voltages: &[f64]) -> bool {
+    pub fn evaluate_ext_devices(&mut self, voltages: &[f64]) -> SimResult<bool> {
         let transient = self.is_transient;
         let a0 = self.transient_g_scale;
         let t_now = self.transient_time;
@@ -1006,10 +1084,33 @@ impl DeviceSoaBuffer {
         for lt in &ext.ltra {
             lt.evaluate(transient, t_now, cond, rhs);
         }
-        for d in &mut ext.osdi {
-            d.evaluate(voltages, transient, t_now, a0, cond, rhs);
+        let linearize = |d: &mut OsdiRuntimeDevice| {
+            d.set_gmin(gmin);
+            d.linearize(voltages, transient, t_now, a0)
+        };
+        if ext.osdi.len() >= PARALLEL_OSDI_DEVICES {
+            let grouped = ext
+                .osdi
+                .last()
+                .is_some_and(|d| d.linearization_group().is_some());
+            if grouped {
+                ext.osdi.par_chunks_mut(32).try_for_each(|batch| {
+                    linearize_osdi_group(batch, voltages, transient, t_now, a0, gmin)
+                })?;
+            } else {
+                ext.osdi
+                    .par_iter_mut()
+                    .with_min_len(8)
+                    .try_for_each(linearize)?;
+            }
+        } else {
+            ext.osdi.iter_mut().try_for_each(linearize)?;
         }
-        limited
+        // Gather in compiled order to preserve floating-point summation order across threads.
+        for d in &ext.osdi {
+            d.stamp(a0, cond, rhs);
+        }
+        Ok(limited)
     }
 }
 

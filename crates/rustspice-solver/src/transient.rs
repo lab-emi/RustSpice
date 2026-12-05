@@ -10,7 +10,7 @@
 //!   a linear circuit keeps its step (and its LU factors) and interpolates the rows between accepted steps
 //!   (quadratic through the last three accepted points of the current segment, linear right after a
 //!   breakpoint). A row that coincides with an accepted step is that step.
-//! * Internal steps are bounded by `hmax = min(tstep, tmax, (tstop - tstart) / 50)` and chosen from a
+//! * Internal steps are bounded by the explicit `tmax` or `min(tstep, (tstop - tstart) / 50)` and chosen from a
 //!   divided-difference estimate of the LTE of every capacitor voltage and inductor current
 //!   (`h^3 |y'''| / 12` for the trapezoid). A step whose estimate exceeds the tolerance is rejected and
 //!   repeated with a smaller step.
@@ -69,6 +69,8 @@ pub struct TranOptions {
     pub vntol: f64,
     /// Smallest absolute LTE tolerance of inductor currents in amperes (SPICE `abstol`).
     pub abstol: f64,
+    /// Absolute LTE tolerance for compact-model charge in coulombs (SPICE `chgtol`).
+    pub chgtol: f64,
     /// Factor by which the LTE estimate may exceed the tolerance (SPICE `trtol`).
     pub trtol: f64,
     /// Also store every accepted internal step that falls between two output rows (ngspice's rawfile without
@@ -85,6 +87,7 @@ impl Default for TranOptions {
             reltol: 1e-3,
             vntol: 1e-6,
             abstol: 1e-12,
+            chgtol: 1e-14,
             trtol: 7.0,
             internal_points: false,
         }
@@ -634,10 +637,9 @@ impl TransientSolver {
         // Internal steps are not stored, but they are work: bound them as well (Rule 9).
         let step_budget = (64.0 * est_points).max(4_000_000.0) as u64;
 
-        let mut hmax = tstep.min((tstop - tstart) / 50.0);
-        if let Some(tm) = tmax.filter(|v| v.is_finite() && *v > 0.0) {
-            hmax = hmax.min(tm);
-        }
+        let mut hmax = tmax
+            .filter(|v| v.is_finite() && *v > 0.0)
+            .unwrap_or_else(|| tstep.min((tstop - tstart) / 50.0));
         if let Some(min_td) = topo.soa.ext.min_tline_delay() {
             hmax = hmax.min(0.5 * min_td);
         }
@@ -915,6 +917,7 @@ impl TransientSolver {
                             });
                         }
                     }
+                    Err(e @ SimError::OsdiError(_)) => return Err(e),
                     Err(e) => {
                         newton_retries += 1;
                         rejected_steps += 1;
@@ -931,6 +934,7 @@ impl TransientSolver {
                     }
                 }
 
+                topo.soa.ext.refresh_osdi_charges(&x, t_new)?;
                 // LTE estimate (none on the backward-Euler restart steps: too little history on this side of the
                 // corner; the BDF-2 step is checked once two steps lie after it)
                 let order = step_method.order();
@@ -1114,7 +1118,7 @@ impl TransientSolver {
             topo.soa.ind_v_prev[i] = vp - vn;
         }
         let vt = topo.soa.temp_vt;
-        topo.soa.ext.start_charges(&x, vt);
+        topo.soa.ext.start_charges(&x, vt)?;
         Ok((x, op.iterations))
     }
 
@@ -1178,7 +1182,7 @@ impl TransientSolver {
         }
         // junction and gate charges hold the voltages of the initial conditions like stiff capacitors
         let vt = topo.soa.temp_vt;
-        topo.soa.ext.start_charges(&x, vt);
+        topo.soa.ext.start_charges(&x, vt)?;
         topo.soa.ext.set_charge_history(-1.0 / h0, 0.0, false);
         NonlinearSolver::sync_device_voltages(topo, &x);
         linear_solver.invalidate_factorization();
@@ -1206,7 +1210,7 @@ impl TransientSolver {
             topo.soa.ind_i_prev2[i] = il;
             topo.soa.ind_v_prev[i] = vp - vn;
         }
-        topo.soa.ext.start_charges(&x, vt);
+        topo.soa.ext.start_charges(&x, vt)?;
         topo.soa.is_transient = false;
         Ok((x, iters))
     }
@@ -1404,8 +1408,12 @@ impl TransientSolver {
             );
         }
         // junction and gate charges: the voltage floor carried to charge by the branch capacitance
-        soa.ext.for_each_charge(x, soa.temp_vt, |q, q0, q1, q2, c| {
-            check(o.vntol * c, q, q0, q1, q2)
+        soa.ext
+            .for_each_builtin_charge(x, soa.temp_vt, |q, q0, q1, q2, c| {
+                check(o.vntol * c, q, q0, q1, q2)
+            });
+        soa.ext.for_each_osdi_charge(|q, q0, q1, q2, c| {
+            check(o.chgtol.max(o.vntol * c), q, q0, q1, q2)
         });
         r
     }
@@ -1491,7 +1499,7 @@ impl TransientSolver {
             topo.soa.ind_v_prev[i] = vl;
         }
         let (a0, vt) = (topo.soa.transient_g_scale, topo.soa.temp_vt);
-        topo.soa.ext.commit_charges(x, a0, vt);
+        topo.soa.ext.commit_sampled_charges(x, a0, vt);
         topo.soa.ext.commit_tlines(t, x);
     }
 }

@@ -372,7 +372,7 @@ impl ComputeBackend for MetalUmaBackend {
         let diodes_limited = self.eval_diodes_df64(state, voltages);
         self.eval_mosfets_df64(state, voltages);
         // couplings, polynomial sources, full junctions and Meyer capacitances: host `f64`, as on the CPU
-        let ext_limited = state.evaluate_ext_devices(voltages);
+        let ext_limited = state.evaluate_ext_devices(voltages)?;
         state.limiter_active = diodes_limited || ext_limited;
         Ok(())
     }

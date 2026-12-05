@@ -168,6 +168,12 @@ struct Parser<'s, 'a> {
     /// Arguments of the user function being evaluated (looked up before the scope).
     args: Option<&'s FxHashMap<String, f64>>,
     call_depth: usize,
+    /// Token offset of a statistical draw multiplied directly by zero.
+    inactive_draw: Option<usize>,
+}
+
+fn statistical_function(name: &str) -> bool {
+    matches!(name, "agauss" | "gauss" | "aunif" | "unif")
 }
 
 impl Parser<'_, '_> {
@@ -228,7 +234,15 @@ impl Parser<'_, '_> {
         let mut lhs = self.binary(level + 1, depth + 1)?;
         while let Some(op) = self.peek_op().filter(|o| LEVELS[level].contains(o)) {
             self.pos += 1;
+            let previous = self.inactive_draw;
+            if op == "*"
+                && lhs == 0.0
+                && matches!(self.toks.get(self.pos), Some(Tok::Ident(name)) if statistical_function(name))
+            {
+                self.inactive_draw = Some(self.pos);
+            }
             let rhs = self.binary(level + 1, depth + 1)?;
+            self.inactive_draw = previous;
             let t = |b: bool| if b { 1.0 } else { 0.0 };
             lhs = match op {
                 "||" => t(lhs != 0.0 || rhs != 0.0),
@@ -295,6 +309,7 @@ impl Parser<'_, '_> {
                 Ok(v)
             }
             Some(Tok::Ident(name)) => {
+                let inactive_draw = self.inactive_draw == Some(self.pos);
                 self.pos += 1;
                 if self.eat("(") {
                     let mut args = Vec::new();
@@ -307,7 +322,7 @@ impl Parser<'_, '_> {
                             self.expect(",")?;
                         }
                     }
-                    return self.call(&name, &args);
+                    return self.call(&name, &args, inactive_draw);
                 }
                 if let Some(v) = self.args.and_then(|a| a.get(&name)) {
                     return Ok(*v);
@@ -326,7 +341,7 @@ impl Parser<'_, '_> {
         }
     }
 
-    fn call(&mut self, name: &str, a: &[f64]) -> Result<f64, String> {
+    fn call(&mut self, name: &str, a: &[f64], inactive_draw: bool) -> Result<f64, String> {
         let arity = |n: usize| -> Result<(), String> {
             if a.len() == n {
                 Ok(())
@@ -339,6 +354,17 @@ impl Parser<'_, '_> {
             Ok(f(a[0]))
         };
         match name {
+            "agauss" | "gauss" | "aunif" | "unif" => {
+                arity(if name.ends_with("gauss") { 3 } else { 2 })?;
+                if inactive_draw {
+                    // A typical-corner mismatch switch of zero removes the draw entirely.
+                    Ok(a[0])
+                } else {
+                    Err(format!(
+                        "active statistical expression `{name}()` is unsupported"
+                    ))
+                }
+            }
             "abs" => f1(f64::abs),
             "sqrt" => f1(f64::sqrt),
             "exp" => f1(f64::exp),
@@ -436,6 +462,7 @@ impl Parser<'_, '_> {
                     scope: self.scope,
                     args: Some(&bound),
                     call_depth: self.call_depth + 1,
+                    inactive_draw: None,
                 };
                 let v = p.ternary(0)?;
                 if p.pos != toks.len() {
@@ -447,16 +474,20 @@ impl Parser<'_, '_> {
     }
 }
 
-/// Strips one level of `{...}` or `'...'` around an expression.
+/// Strips enclosing SPICE expression delimiters, including `{"..."}`.
 pub fn unwrap_delimiters(src: &str) -> &str {
-    let t = src.trim();
-    if t.len() >= 2
-        && ((t.starts_with('{') && t.ends_with('}')) || (t.starts_with('\'') && t.ends_with('\'')))
-    {
-        &t[1..t.len() - 1]
-    } else {
-        t
+    let mut t = src.trim();
+    while t.len() >= 2 {
+        let b = t.as_bytes();
+        if !matches!(
+            (b[0], b[b.len() - 1]),
+            (b'{', b'}') | (b'\'', b'\'') | (b'"', b'"')
+        ) {
+            break;
+        }
+        t = t[1..t.len() - 1].trim();
     }
+    t
 }
 
 /// Evaluates `src` (with or without its `{}` / `''` delimiters). A non-finite result (overflow, division by zero,
@@ -473,6 +504,7 @@ pub fn eval(src: &str, scope: Scope<'_>) -> Result<f64, String> {
         scope,
         args: None,
         call_depth: 0,
+        inactive_draw: None,
     };
     let v = p.ternary(0)?;
     if p.pos != toks.len() {

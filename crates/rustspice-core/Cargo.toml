@@ -9,7 +9,9 @@ repository.workspace = true
 description = "Core Netlist AST, Zero-Copy SPICE Parser, 64-Byte Aligned SoA Storage, Conflict-Free CSC Gather Tables, Df64 Precision, and OSDI Interface"
 
 [dependencies]
+libc = "0.2"
 libloading.workspace = true
+rayon.workspace = true
 rustc-hash.workspace = true
 rustspice-macros.workspace = true
 serde.workspace = true

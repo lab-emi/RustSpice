@@ -1205,6 +1205,10 @@ pub struct Netlist {
     pub ltra_models: FxHashMap<String, LtraModelParams>,
     #[serde(default)]
     pub osdi_libraries: Vec<String>,
+    /// Permit reuse of transient linearizations for libraries whose model
+    /// equations are smooth and do not depend explicitly on time.
+    #[serde(default)]
+    pub osdi_time_invariant: bool,
     #[serde(default)]
     pub osdi_models: FxHashMap<String, OsdiModelCard>,
     #[serde(default)]
@@ -1250,6 +1254,9 @@ pub struct Netlist {
     /// `.options gmin=`: conductance across every junction (`None` = 1e-12 S).
     #[serde(default)]
     pub gmin: Option<f64>,
+    /// Use second-order Gear integration (`.options method=gear`).
+    #[serde(default)]
+    pub transient_gear: bool,
     pub analyses: Vec<AnalysisCmd>,
     /// Circuit temperature, °C (`.temp`, `.options temp=`; `None` = 27 °C).
     #[serde(default)]
@@ -1594,6 +1601,7 @@ struct SubcktDef {
     /// `PARAMS:` defaults of the header, `(name, expression)`.
     params: Vec<(String, String)>,
     lines: Vec<(usize, String)>,
+    models: CompactModelCards,
 }
 
 /// Index of the first token of `toks` that starts a parameter list: `params:` or a `name=value` / `name = value`
@@ -1627,13 +1635,7 @@ fn parse_subckt_header(line: &str) -> Result<(String, SubcktDef), String> {
         return Err(".subckt requires a name".to_string());
     }
     let rest = &toks[2..];
-    let k = param_list_start(rest);
-    // a `name = value` pair written with blanks: the name is a positional token in front of a lone `=`
-    let k = if k < rest.len() && rest[k].starts_with('=') && k > 0 {
-        k - 1
-    } else {
-        k
-    };
+    let k = assignment_start(rest);
     let ports = rest[..k].iter().map(|s| (*s).to_string()).collect();
     let params = parse_param_list(&rest[k..].join(" "))?;
     Ok((
@@ -1642,6 +1644,7 @@ fn parse_subckt_header(line: &str) -> Result<(String, SubcktDef), String> {
             ports,
             params,
             lines: Vec::new(),
+            models: CompactModelCards::default(),
         },
     ))
 }
@@ -1676,7 +1679,7 @@ fn parse_func_card(rest: &str) -> Result<(String, crate::expr::FuncDef), String>
     ))
 }
 
-/// Mutable state shared by the second parsing pass (diagnostics bookkeeping only; never alters the circuit).
+/// Mutable state shared by the second parsing pass.
 #[derive(Default)]
 struct ParseState {
     /// Hashes of the lower-cased element names seen so far (duplicate detection without allocation).
@@ -1690,6 +1693,84 @@ struct ParseState {
     pending_tc: Vec<PendingTc>,
     /// Element references checked once every card is read: (line, element, referenced name, `V` or `L`).
     controls: Vec<(usize, String, String, u8)>,
+    mos_geometry: MosGeometryOptions,
+}
+
+#[derive(Clone, Copy)]
+struct MosGeometryOptions {
+    scale: f64,
+    width_per_finger: bool,
+}
+
+impl Default for MosGeometryOptions {
+    fn default() -> Self {
+        Self {
+            scale: 1.0,
+            width_per_finger: false,
+        }
+    }
+}
+
+fn read_model_options(
+    lines: &[(usize, String)],
+    scope: crate::expr::Scope<'_>,
+) -> SimResult<(MosGeometryOptions, Option<f64>)> {
+    let mut geometry = MosGeometryOptions::default();
+    let mut tnom = None;
+    for (line_no, line) in lines {
+        let command = line.split_whitespace().next().unwrap_or_default();
+        if !matches!(
+            command.to_ascii_lowercase().as_str(),
+            ".options" | ".option" | ".opt"
+        ) {
+            continue;
+        }
+        let evaluated =
+            crate::expr::substitute(&line[command.len()..], scope).map_err(|message| {
+                SimError::ParseError {
+                    line: *line_no,
+                    message,
+                }
+            })?;
+        for param in scan_key_values(&evaluated, scope.globals) {
+            match (param.key.as_str(), param.val) {
+                ("scale", Some(scale)) if scale.is_finite() && scale > 0.0 => {
+                    geometry.scale = scale;
+                }
+                ("wnflag", Some(0.0)) => geometry.width_per_finger = false,
+                ("wnflag", Some(1.0)) => geometry.width_per_finger = true,
+                ("tnom", Some(value)) => {
+                    tnom = Some(check_temperature(value, "`.options tnom`", *line_no)?);
+                }
+                ("scale" | "wnflag", _) => {
+                    return Err(SimError::ParseError {
+                        line: *line_no,
+                        message: format!(
+                            "invalid MOS geometry option `{}={}`",
+                            param.key, param.raw
+                        ),
+                    });
+                }
+                _ => {}
+            }
+        }
+    }
+    Ok((geometry, tnom))
+}
+
+impl MosGeometryOptions {
+    fn scale_instance(self, params: &mut FxHashMap<String, f64>) {
+        for key in ["l", "w", "ps", "pd", "sa", "sb", "sd"] {
+            if let Some(value) = params.get_mut(key) {
+                *value *= self.scale;
+            }
+        }
+        for key in ["as", "ad"] {
+            if let Some(value) = params.get_mut(key) {
+                *value *= self.scale * self.scale;
+            }
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
@@ -2041,6 +2122,7 @@ fn parse_source(
     let mut param_lines: FxHashMap<String, usize> = FxHashMap::default();
     let mut funcs: FxHashMap<String, crate::expr::FuncDef> = FxHashMap::default();
     let mut model_lines: Vec<(usize, String)> = Vec::new();
+    let mut compact_models = CompactModelCards::default();
     let mut global_nodes: FxHashSet<String> = FxHashSet::default();
 
     // Pre-pass 1a: collect top-level `.param` and `.func` definitions (outside `.subckt` bodies)
@@ -2138,9 +2220,19 @@ fn parse_source(
             }
             continue;
         }
-        // `.model` cards are circuit-wide, also when written inside a `.subckt` body
         if is_card(".model") {
-            model_lines.push((line_no, line));
+            if let Some((_, _, sub)) = open_subckts.last_mut() {
+                if needs_instance_model_scope(&line) {
+                    sub.models.insert(line_no, line);
+                } else {
+                    // Preserve circuit-wide visibility of legacy, parameter-independent cards.
+                    model_lines.push((line_no, line));
+                }
+            } else if bsim_level(&line).is_some() {
+                compact_models.insert(line_no, line);
+            } else {
+                model_lines.push((line_no, line));
+            }
             continue;
         }
         if let Some((_, _, sub)) = open_subckts.last_mut() {
@@ -2190,6 +2282,8 @@ fn parse_source(
             message: format!("`.subckt {name}` has no matching `.ends`"),
         });
     }
+    let (mos_geometry, tnom) = read_model_options(&top_lines, top_scope)?;
+    netlist.tnom = tnom;
     for (line_no, line) in model_lines {
         let scope = crate::expr::Scope {
             globals: &netlist.params,
@@ -2204,19 +2298,31 @@ fn parse_source(
     }
 
     // Expand subcircuits (`X...`) with an explicit stack: bounded by `limits`, never by the call stack
-    let expanded_lines = expand_subcircuits(
+    let scope = crate::expr::Scope {
+        globals: &netlist.params,
+        locals: None,
+        funcs: &funcs,
+    };
+    let expanded = expand_subcircuits(
         &top_lines,
         &subckts,
-        &netlist.params,
-        &funcs,
+        &compact_models,
+        scope,
         &global_nodes,
         limits,
+        mos_geometry,
     )?;
+    for (line_no, line) in expanded.models {
+        parse_model_card(line_no, &line, &mut netlist, &osdi_modules, &mut sink)?;
+    }
 
     // Second pass: parse all elements and analysis cards
-    let mut state = ParseState::default();
-    state.seen_names.reserve(expanded_lines.len());
-    for (line_no, line) in expanded_lines {
+    let mut state = ParseState {
+        mos_geometry,
+        ..ParseState::default()
+    };
+    state.seen_names.reserve(expanded.lines.len());
+    for (line_no, line) in expanded.lines {
         parse_statement(line_no, &line, &mut netlist, &mut sink, &mut state)?;
     }
 
@@ -2459,11 +2565,128 @@ fn filter_conditionals(
     Ok(out)
 }
 
+#[derive(Clone, Debug, Default)]
+struct CompactModelCards {
+    exact: FxHashMap<String, (usize, String)>,
+    bins: FxHashMap<String, Vec<(String, [f64; 4])>>,
+}
+
+impl CompactModelCards {
+    fn insert(&mut self, line_no: usize, line: String) {
+        let Some(name) = line.split_whitespace().nth(1).map(str::to_ascii_lowercase) else {
+            return;
+        };
+        if bsim_level(&line).is_some() {
+            if let Some((base, suffix)) = name.rsplit_once('.') {
+                if suffix.parse::<u32>().is_ok() {
+                    let params = FxHashMap::default();
+                    let dimensions = ["lmin", "lmax", "wmin", "wmax"].map(|key| {
+                        card_field(&line, key).and_then(|v| parse_spice_number(v, &params))
+                    });
+                    if let [Some(lmin), Some(lmax), Some(wmin), Some(wmax)] = dimensions {
+                        self.bins
+                            .entry(base.to_string())
+                            .or_default()
+                            .push((name.clone(), [lmin, lmax, wmin, wmax]));
+                    }
+                }
+            }
+        }
+        self.exact.insert(name, (line_no, line));
+    }
+
+    fn select(
+        &self,
+        name: &str,
+        geometry: impl FnOnce() -> Option<(f64, f64)>,
+    ) -> Result<Option<&(usize, String)>, String> {
+        if let Some(card) = self.exact.get(name) {
+            return Ok(Some(card));
+        }
+        let Some(bins) = self.bins.get(name) else {
+            return Ok(None);
+        };
+        let (l, w) =
+            geometry().ok_or_else(|| format!("model `{name}` needs L and W to select a bin"))?;
+        let in_range = |x: f64, lo: f64, hi: f64| {
+            (x - lo).abs() < 1e-9 || (x - hi).abs() < 1e-9 || (lo < x && x < hi)
+        };
+        // ngspice searches bins in reverse declaration order, including a 1 nm fit tolerance.
+        for (bin, [lmin, lmax, wmin, wmax]) in bins.iter().rev() {
+            if in_range(l, *lmin, *lmax) && in_range(w, *wmin, *wmax) {
+                return Ok(self.exact.get(bin));
+            }
+        }
+        Err(format!("model `{name}` has no bin for L={l:e}, W={w:e}"))
+    }
+}
+
+fn card_field<'a>(line: &'a str, key: &str) -> Option<&'a str> {
+    let mut tokens = line
+        .split(|c: char| c.is_whitespace() || matches!(c, '(' | ')' | ',' | '='))
+        .filter(|s| !s.is_empty())
+        .skip(3);
+    tokens.find(|s| s.eq_ignore_ascii_case(key))?;
+    tokens.next()
+}
+
+fn card_model_type(line: &str) -> Option<&str> {
+    line.split_whitespace().nth(2)?.split('(').next()
+}
+
+fn bsim_level(line: &str) -> Option<u32> {
+    let kind = card_model_type(line)?;
+    if !kind.eq_ignore_ascii_case("nmos") && !kind.eq_ignore_ascii_case("pmos") {
+        return None;
+    }
+    let level: f64 = card_field(line, "level")?.parse().ok()?;
+    match level {
+        8.0 | 49.0 | 14.0 | 54.0 => Some(level as u32),
+        _ => None,
+    }
+}
+
+fn needs_instance_model_scope(line: &str) -> bool {
+    let Some(kind) = card_model_type(line) else {
+        return false;
+    };
+    line.contains(['{', '\''])
+        || bsim_level(line).is_some()
+        || !matches!(
+            kind.to_ascii_lowercase().as_str(),
+            "d" | "r"
+                | "c"
+                | "nmos"
+                | "pmos"
+                | "npn"
+                | "pnp"
+                | "njf"
+                | "pjf"
+                | "nmf"
+                | "pmf"
+                | "sw"
+                | "csw"
+                | "ltra"
+                | "l"
+                | "urc"
+                | "vdmos"
+                | "txl"
+                | "cpl"
+        )
+}
+
+#[derive(Default)]
+struct ExpandedDeck {
+    lines: Vec<(usize, String)>,
+    models: Vec<(usize, String)>,
+}
+
 /// One level of the explicit hierarchy stack used by [`expand_subcircuits`].
 struct ExpandFrame<'a> {
     /// Lower-case subcircuit name (empty for the top level).
     name: &'a str,
     lines: std::borrow::Cow<'a, [(usize, String)]>,
+    models: &'a CompactModelCards,
     next: usize,
     prefix: String,
     port_map: FxHashMap<String, String>,
@@ -2497,18 +2720,25 @@ fn expansion_limit(
 fn expand_subcircuits(
     top_lines: &[(usize, String)],
     subckts: &FxHashMap<String, SubcktDef>,
-    globals: &FxHashMap<String, f64>,
-    funcs: &FxHashMap<String, crate::expr::FuncDef>,
+    compact_models: &CompactModelCards,
+    scope: crate::expr::Scope<'_>,
     global_nodes: &FxHashSet<String>,
     limits: &ResourceLimits,
-) -> SimResult<Vec<(usize, String)>> {
-    let mut out: Vec<(usize, String)> = Vec::with_capacity(top_lines.len());
+    mos_geometry: MosGeometryOptions,
+) -> SimResult<ExpandedDeck> {
+    let crate::expr::Scope { globals, funcs, .. } = scope;
+    let mut out = ExpandedDeck {
+        lines: Vec::with_capacity(top_lines.len()),
+        ..ExpandedDeck::default()
+    };
+    let mut specialized = FxHashMap::<String, String>::default();
     let mut cards = 0usize;
     let mut bytes = 0usize;
     let mut active: FxHashSet<&str> = FxHashSet::default();
     let mut stack: Vec<ExpandFrame> = vec![ExpandFrame {
         name: "",
         lines: std::borrow::Cow::Borrowed(top_lines),
+        models: compact_models,
         next: 0,
         prefix: String::new(),
         port_map: FxHashMap::default(),
@@ -2525,6 +2755,7 @@ fn expand_subcircuits(
         let line_no = &line_no;
         let raw_line = &raw_line;
         frame.next += 1;
+        let frame = stack.last().expect("nonempty expansion stack");
         cards += 1;
         if cards > limits.max_expanded_cards {
             return Err(expansion_limit(
@@ -2566,10 +2797,7 @@ fn expand_subcircuits(
             let toks: Vec<&str> = line.split_whitespace().collect();
             let inst_name = toks[0];
             let rest = &toks[1..];
-            let mut k = param_list_start(rest);
-            if k < rest.len() && rest[k].starts_with('=') && k > 0 {
-                k -= 1;
-            }
+            let k = assignment_start(rest);
             if k == 0 {
                 return Err(SimError::ParseError {
                     line: *line_no,
@@ -2669,18 +2897,40 @@ fn expand_subcircuits(
             stack.push(ExpandFrame {
                 name: sub_key.as_str(),
                 lines: child_lines,
+                models: &sub.models,
                 next: 0,
                 prefix: new_prefix,
                 port_map: child_map,
                 locals,
             });
         } else {
-            let text = if frame.prefix.is_empty() {
+            let text = if frame.prefix.is_empty() && compact_models.exact.is_empty() {
                 line.clone()
             } else {
-                rewrite_subckt_line(line, &frame.prefix, &frame.port_map)
+                let toks: Vec<&str> = line.split_whitespace().collect();
+                let model_count = out.models.len();
+                let model = specialize_model(
+                    &toks,
+                    &stack,
+                    scope,
+                    mos_geometry,
+                    &mut specialized,
+                    &mut out,
+                )
+                .map_err(|message| SimError::ParseError {
+                    line: *line_no,
+                    message,
+                })?;
+                for (_, model_card) in &out.models[model_count..] {
+                    bytes = bytes.saturating_add(model_card.len());
+                }
+                if frame.prefix.is_empty() && model.is_none() {
+                    line.clone()
+                } else {
+                    rewrite_instance_line(line, &toks, frame, scope, model)
+                }
             };
-            bytes += text.len();
+            bytes = bytes.saturating_add(text.len());
             if bytes > limits.max_expanded_bytes {
                 return Err(expansion_limit(
                     "expanded_bytes",
@@ -2692,10 +2942,90 @@ fn expand_subcircuits(
                     "flattened instance names grow with the nesting depth; reduce depth or raise --max-expanded-mib",
                 ));
             }
-            out.push((*line_no, text));
+            out.lines.push((*line_no, text));
         }
     }
     Ok(out)
+}
+
+fn assignment_start(toks: &[&str]) -> usize {
+    let start = param_list_start(toks);
+    if start > 0 && toks.get(start).is_some_and(|s| s.starts_with('=')) {
+        start - 1
+    } else {
+        start
+    }
+}
+
+fn model_position(toks: &[&str]) -> Option<usize> {
+    let lead = toks.first()?.as_bytes()[0].to_ascii_uppercase();
+    let index = match lead {
+        b'M' | b'S' | b'O' => 5,
+        b'N' => assignment_start(toks).checked_sub(1)?,
+        b'J' | b'Z' | b'Q' | b'W' => 4,
+        b'D' | b'R' | b'C' => 3,
+        _ => return None,
+    };
+    (index >= 2 && index < toks.len()).then_some(index)
+}
+
+fn specialize_model(
+    toks: &[&str],
+    stack: &[ExpandFrame<'_>],
+    scope: crate::expr::Scope<'_>,
+    mos_geometry: MosGeometryOptions,
+    specialized: &mut FxHashMap<String, String>,
+    out: &mut ExpandedDeck,
+) -> Result<Option<(usize, String)>, String> {
+    let Some(index) = model_position(toks) else {
+        return Ok(None);
+    };
+    let name = toks[index].to_ascii_lowercase();
+    let geometry = || {
+        let params = scan_key_values(&toks[index + 1..].join(" "), scope.globals);
+        let get = |key| {
+            let param = params.iter().rev().find(|p| p.key == key)?;
+            scope.lookup(&param.raw.to_ascii_lowercase()).or(param.val)
+        };
+        let width_per_finger = get("wnflag").map_or(mos_geometry.width_per_finger, |n| n != 0.0);
+        let fingers = if width_per_finger {
+            get("nf").unwrap_or(1.0)
+        } else {
+            1.0
+        };
+        Some((
+            get("l")? * mos_geometry.scale,
+            get("w")? / fingers * mos_geometry.scale,
+        ))
+    };
+    for frame in stack.iter().rev() {
+        let Some((line_no, card)) = frame.models.select(&name, geometry)? else {
+            continue;
+        };
+        let scope = crate::expr::Scope {
+            locals: Some(&frame.locals),
+            ..scope
+        };
+        let evaluated =
+            crate::expr::substitute(card, scope).map_err(|e| format!("{e} in `{}`", clip(card)))?;
+        if let Some(model) = specialized.get(&evaluated) {
+            return Ok(Some((index, model.clone())));
+        }
+        let head = evaluated.split_whitespace().next().unwrap();
+        let rest = evaluated[head.len()..].trim_start();
+        let declared_name = rest.split_whitespace().next().unwrap();
+        let model = if frame.prefix.is_empty() {
+            declared_name.to_ascii_lowercase()
+        } else {
+            format!("{}.{declared_name}", frame.prefix).to_ascii_lowercase()
+        };
+        let type_and_params = &rest[declared_name.len()..];
+        out.models
+            .push((*line_no, format!(".model {model}{type_and_params}")));
+        specialized.insert(evaluated, model.clone());
+        return Ok(Some((index, model)));
+    }
+    Ok(None)
 }
 
 /// Cards whose text is not an expression context (file names and similar may contain quotes or braces).
@@ -2718,11 +3048,16 @@ fn instance_scope(
     globals: &FxHashMap<String, f64>,
     funcs: &FxHashMap<String, crate::expr::FuncDef>,
 ) -> Result<FxHashMap<String, f64>, String> {
-    let has_body_params = sub
-        .lines
-        .iter()
-        .any(|(_, l)| l.len() >= 6 && l[..6].eq_ignore_ascii_case(".param"));
-    if sub.params.is_empty() && overrides.is_empty() && !has_body_params {
+    let mut defaults = sub.params.clone();
+    for (_, line) in &sub.lines {
+        if line
+            .get(..6)
+            .is_some_and(|s| s.eq_ignore_ascii_case(".param"))
+        {
+            defaults.extend(crate::expr::split_assignments(&line[6..])?);
+        }
+    }
+    if defaults.is_empty() && overrides.is_empty() {
         return Ok(outer.clone());
     }
     let mut table = outer.clone();
@@ -2733,34 +3068,17 @@ fn instance_scope(
     };
     let mut given: FxHashSet<&str> = FxHashSet::default();
     for (name, expr) in overrides {
-        if !sub.params.iter().any(|(p, _)| p == name) {
+        if !defaults.iter().any(|(p, _)| p == name) {
             return Err(format!("`{name}` is not a parameter of the subcircuit"));
         }
         let v = crate::expr::eval(expr, outer_scope).map_err(|e| format!("{name}={expr}: {e}"))?;
         table.insert(name.clone(), v);
         given.insert(name.as_str());
     }
-    let defaults: Vec<(String, String)> = sub
-        .params
-        .iter()
-        .filter(|(p, _)| !given.contains(p.as_str()))
-        .cloned()
-        .collect();
+    defaults.retain(|(p, _)| !given.contains(p.as_str()));
     let failed = crate::expr::resolve_params_in(&defaults, &mut table, Some(globals), funcs);
     if let Some((name, reason)) = failed.first() {
         return Err(format!("parameter `{name}`: {reason}"));
-    }
-    if has_body_params {
-        let mut body_defs: Vec<(String, String)> = Vec::new();
-        for (_, l) in &sub.lines {
-            if l.len() >= 6 && l[..6].eq_ignore_ascii_case(".param") {
-                body_defs.extend(crate::expr::split_assignments(&l[6..])?);
-            }
-        }
-        let failed = crate::expr::resolve_params_in(&body_defs, &mut table, Some(globals), funcs);
-        if let Some((name, reason)) = failed.first() {
-            return Err(format!("`.param {name}`: {reason}"));
-        }
     }
     Ok(table)
 }
@@ -2780,15 +3098,23 @@ fn map_subckt_node(raw: &str, prefix: &str, port_map: &FxHashMap<String, String>
     }
 }
 
-fn rewrite_subckt_line(line: &str, prefix: &str, port_map: &FxHashMap<String, String>) -> String {
-    let toks: Vec<&str> = line.split_whitespace().collect();
+fn rewrite_instance_line(
+    line: &str,
+    toks: &[&str],
+    frame: &ExpandFrame<'_>,
+    scope: crate::expr::Scope<'_>,
+    model: Option<(usize, String)>,
+) -> String {
     if toks.is_empty() {
         return String::new();
     }
+    let prefix = &frame.prefix;
+    let port_map = &frame.port_map;
     let lead = toks[0].as_bytes()[0].to_ascii_uppercase();
+    let model_index = model_position(toks).unwrap_or(0);
     // positions of the nodes and of the names of other elements (prefixed like the element names)
     let poly = matches!(lead, b'G' | b'E')
-        .then(|| poly_dimension(&toks))
+        .then(|| poly_dimension(toks))
         .flatten();
     let (nodes, refs): (&[usize], &[usize]) = match (lead, poly) {
         (_, Some((_, 4))) => (&[1, 2, 4, 5], &[]),
@@ -2798,15 +3124,36 @@ fn rewrite_subckt_line(line: &str, prefix: &str, port_map: &FxHashMap<String, St
         (b'G' | b'E' | b'M' | b'S' | b'T' | b'O', _) => (&[1, 2, 3, 4], &[]),
         (b'F' | b'H' | b'W', _) => (&[1, 2], &[3]),
         (b'K', _) => (&[], &[1, 2]),
+        (b'N', _) => (&[], &[]),
         _ => return line.to_string(),
     };
     let mut parts = Vec::with_capacity(toks.len());
-    parts.push(format!("{}_{}", toks[0], prefix));
+    parts.push(if prefix.is_empty() {
+        toks[0].to_string()
+    } else {
+        format!("{}_{prefix}", toks[0])
+    });
     for (idx, tok) in toks.iter().enumerate().skip(1) {
-        if nodes.contains(&idx) {
+        if let Some((_, name)) = model.as_ref().filter(|(at, _)| *at == idx) {
+            parts.push(name.clone());
+        } else if nodes.contains(&idx) || (lead == b'N' && idx < model_index) {
             parts.push(map_subckt_node(tok, prefix, port_map));
-        } else if refs.contains(&idx) {
+        } else if !prefix.is_empty() && refs.contains(&idx) {
             parts.push(format!("{tok}_{prefix}"));
+        } else if !frame.locals.is_empty() && matches!(lead, b'M' | b'N') && idx > model_index {
+            // PDK wrappers use bare parameter names as well as bracketed expressions.
+            if let Some((key, value)) = tok.split_once('=') {
+                if let Some(v) = scope.lookup(&value.to_ascii_lowercase()) {
+                    parts.push(format!("{key}={v:e}"));
+                    continue;
+                }
+            } else if toks[idx - 1].ends_with('=') {
+                if let Some(v) = scope.lookup(&tok.to_ascii_lowercase()) {
+                    parts.push(format!("{v:e}"));
+                    continue;
+                }
+            }
+            parts.push((*tok).to_string());
         } else {
             parts.push((*tok).to_string());
         }
@@ -2893,7 +3240,41 @@ fn parse_model_card(
     let mname = toks[1].to_ascii_lowercase();
     let mtype = toks[2].to_ascii_uppercase();
     let pairs = scan_key_values(line, &netlist.params);
-    let kv = kv_map(&pairs);
+    let mut kv = kv_map(&pairs);
+
+    // The device equations come from the caller's OpenVAF library. Preserve the foundry
+    // parameters and select the model card in the SPICE reader, before passing it to OSDI.
+    let bsim_module = match bsim_level(line) {
+        Some(8 | 49) => osdi_modules.get("bsim3_va"),
+        Some(14 | 54) => osdi_modules.get("bsim4va"),
+        _ => None,
+    };
+    if let Some(module) = bsim_module {
+        kv.insert("type".to_string(), if mtype == "PMOS" { -1.0 } else { 1.0 });
+        kv.entry("tnom".to_string())
+            .or_insert(netlist.tnom.unwrap_or(crate::temperature::DEFAULT_TEMP_C));
+        for key in ["level", "lmin", "lmax", "wmin", "wmax"] {
+            kv.remove(key);
+        }
+        if let Some(value) = kv.get_mut("binunit") {
+            // Both implementations use SI size coefficients for every setting other than 1.
+            *value = u8::from(*value == 1.0).into();
+        }
+        if module == "bsim4va" {
+            // Native BSIM4 cards use the separate NOFF/VOFFCV C-V expression
+            // by default (always in 4.5). The Verilog-A port defaults to 1.
+            kv.entry("cvchargemod".to_string()).or_insert(0.0);
+        }
+        netlist.osdi_models.insert(
+            mname,
+            OsdiModelCard {
+                name: toks[1].to_string(),
+                module_name: module.clone(),
+                params: kv,
+            },
+        );
+        return Ok(());
+    }
 
     if mtype == "D" {
         let mut model = DiodeModelParams {
@@ -4226,19 +4607,22 @@ fn parse_statement(
                 }
             }
             "options" | "option" | "opt" => {
-                for (k, v) in scan_key_values(&toks[1..].join(" "), &netlist.params)
-                    .into_iter()
-                    .filter_map(|p| p.val.map(|v| (p.key, v)))
-                {
-                    match k.as_str() {
-                        "temp" => {
+                for param in scan_key_values(&toks[1..].join(" "), &netlist.params) {
+                    match (param.key.as_str(), param.val) {
+                        ("method", _) if param.raw.eq_ignore_ascii_case("gear") => {
+                            netlist.transient_gear = true;
+                        }
+                        ("method", _) if param.raw.eq_ignore_ascii_case("trap") => {
+                            netlist.transient_gear = false;
+                        }
+                        ("temp", Some(v)) => {
                             netlist.temp = Some(check_temperature(v, "`.options temp`", line_no)?)
                         }
-                        "tnom" => {
+                        ("tnom", Some(v)) => {
                             netlist.tnom = Some(check_temperature(v, "`.options tnom`", line_no)?)
                         }
-                        "gmin" if v >= 0.0 && v.is_finite() => netlist.gmin = Some(v),
-                        "gmin" => sink.fatal(
+                        ("gmin", Some(v)) if v >= 0.0 && v.is_finite() => netlist.gmin = Some(v),
+                        ("gmin", Some(v)) => sink.fatal(
                             line_no,
                             format!("`.options gmin={v}` is not a valid conductance"),
                         ),
@@ -4762,9 +5146,11 @@ fn parse_statement(
                 let kv = extract_key_values(&toks[6..].join(" "), &netlist.params);
                 let mult = instance_multiplier(&kv, first, line_no, sink);
                 let mut params = kv.clone();
+                state.mos_geometry.scale_instance(&mut params);
                 params.remove("m");
                 params.remove("temp");
                 params.remove("dtemp");
+                params.remove("wnflag");
                 netlist.osdi_devices.push(OsdiDeviceInstance {
                     name: first.to_string(),
                     nodes: vec![n_drain, n_gate, n_source, n_bulk],
@@ -4805,7 +5191,8 @@ fn parse_statement(
                     ..Default::default()
                 });
             audit_element_tail(Elem::M, first, &toks[6..], &netlist.params, line_no, sink);
-            let kv = extract_key_values(&toks[6..].join(" "), &netlist.params);
+            let mut kv = extract_key_values(&toks[6..].join(" "), &netlist.params);
+            state.mos_geometry.scale_instance(&mut kv);
             let mult = instance_multiplier(&kv, first, line_no, sink);
             let w = kv.get("w").copied();
             let l = kv.get("l").copied();
@@ -5229,10 +5616,7 @@ fn parse_statement(
                         .to_string(),
                 });
             }
-            let first_kv_pos = toks[1..]
-                .iter()
-                .position(|t| t.contains('='))
-                .map_or(toks.len(), |idx| idx + 1);
+            let first_kv_pos = assignment_start(&toks);
             if first_kv_pos < 3 {
                 return Err(SimError::ParseError {
                     line: line_no,

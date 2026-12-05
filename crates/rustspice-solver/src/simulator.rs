@@ -15,7 +15,9 @@ use crate::ac::{solve_ac_sweep, solve_noise_analysis, AcResult, NoiseResult};
 use crate::adjoint::{AdjointGradientResult, AdjointSensitivityEngine, ParameterGradSpec};
 use crate::linear::AdaptiveSparseSolver;
 use crate::nonlinear::{DcOpResult, DcSweepResult, NonlinearSolver, NrOptions};
-use crate::transient::{TranOptions, TranResult, TranSink, TranSpec, TranStats, TransientSolver};
+use crate::transient::{
+    IntegrationMethod, TranOptions, TranResult, TranSink, TranSpec, TranStats, TransientSolver,
+};
 
 #[derive(Clone, Copy, PartialEq)]
 enum SweepVar {
@@ -57,7 +59,14 @@ impl Simulator {
         let (topology, linear_solver) = Self::compile_parts(&netlist, backend.as_ref())?;
         let dim = topology.soa.mna_dim;
         let nonlinear_solver = NonlinearSolver::new(dim, NrOptions::default());
-        let transient_solver = TransientSolver::new(TranOptions::default());
+        let transient_solver = TransientSolver::new(TranOptions {
+            method: if netlist.transient_gear {
+                IntegrationMethod::Bdf2
+            } else {
+                IntegrationMethod::Trapezoidal
+            },
+            ..TranOptions::default()
+        });
         let adjoint_engine = AdjointSensitivityEngine::new();
 
         Ok(Self {
@@ -81,7 +90,10 @@ impl Simulator {
         let init_x = vec![0.0_f64; dim];
         backend.evaluate_devices(&mut topology.soa, &init_x)?;
         backend.stamp_jacobian(&topology.soa, &mut topology.jacobian, &mut init_rhs)?;
-        let linear_solver = AdaptiveSparseSolver::compile(&topology.jacobian)?;
+        let linear_solver = AdaptiveSparseSolver::compile_for_circuit(
+            &topology.jacobian,
+            !topology.soa.ext.osdi.is_empty(),
+        )?;
         Ok((topology, linear_solver))
     }
 

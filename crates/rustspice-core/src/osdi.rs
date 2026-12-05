@@ -3,10 +3,11 @@
 //! `HiSIM`, custom Verilog-A devices) as shared libraries (`.osdi` / `.so` / `.dylib` / `.dll`),
 //! alongside metadata descriptors.
 
+use std::cell::Cell;
 use std::ffi::{c_char, c_void, CStr};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::ptr;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 
 use libloading::Library;
 use rustc_hash::FxHashMap;
@@ -44,7 +45,13 @@ const ANALYSIS_NOISE: u32 = 1024;
 const ANALYSIS_DC: u32 = 2048;
 const ANALYSIS_AC: u32 = 4096;
 const ANALYSIS_TRAN: u32 = 8192;
+const ANALYSIS_IC: u32 = 16384;
+const ANALYSIS_STATIC: u32 = 32768;
 const EVAL_RET_FLAG_FATAL: u32 = 2;
+const EVAL_RET_FLAG_FINISH: u32 = 4;
+const EVAL_RET_FLAG_STOP: u32 = 8;
+const INIT_ERR_OUT_OF_BOUNDS: u32 = 1;
+const LINEARIZATION_VOLTAGE_DELTA: f64 = 1e-6;
 
 // --- Exact #[repr(C)] OSDI v0.3 / v0.4 prefix ABI structs ---
 
@@ -103,12 +110,31 @@ struct OsdiSimParasC {
     vals_str: *const *const c_char,
 }
 
-impl Default for OsdiSimParasC {
-    fn default() -> Self {
+struct OsdiSimParams {
+    names: [*const c_char; 4],
+    values: [f64; 3],
+    string_names: [*const c_char; 1],
+}
+
+impl OsdiSimParams {
+    fn new(gmin: f64, nominal_gmin: f64, nominal_temp_c: f64) -> Self {
         Self {
-            names: ptr::null(),
-            vals: ptr::null(),
-            names_str: ptr::null(),
+            names: [
+                c"gmin".as_ptr(),
+                c"gdev".as_ptr(),
+                c"tnom".as_ptr(),
+                ptr::null(),
+            ],
+            values: [gmin, nominal_gmin, nominal_temp_c],
+            string_names: [ptr::null()],
+        }
+    }
+
+    fn as_abi(&self) -> OsdiSimParasC {
+        OsdiSimParasC {
+            names: self.names.as_ptr(),
+            vals: self.values.as_ptr(),
+            names_str: self.string_names.as_ptr(),
             vals_str: ptr::null(),
         }
     }
@@ -126,11 +152,55 @@ struct OsdiSimInfoC {
 }
 
 #[repr(C)]
+struct OsdiInitErrorC {
+    code: u32,
+    parameter_id: u32,
+}
+
+#[repr(C)]
 #[derive(Clone, Copy)]
 struct OsdiInitInfoC {
     flags: u32,
     num_errors: u32,
-    errors: *mut c_void,
+    errors: *mut OsdiInitErrorC,
+}
+
+impl OsdiInitInfoC {
+    fn check(self, stage: &str, model: &OsdiDescriptor) -> SimResult<()> {
+        if self.num_errors == 0
+            && self.flags & (EVAL_RET_FLAG_FATAL | EVAL_RET_FLAG_FINISH | EVAL_RET_FLAG_STOP) == 0
+        {
+            return Ok(());
+        }
+        let mut errors = Vec::new();
+        if !self.errors.is_null() {
+            // SAFETY: OpenVAF returns a C-allocated array of `num_errors` init records.
+            let data = unsafe { std::slice::from_raw_parts(self.errors, self.num_errors as usize) };
+            for err in data {
+                if err.code == INIT_ERR_OUT_OF_BOUNDS {
+                    let name = model
+                        .params
+                        .get(err.parameter_id as usize)
+                        .map(|p| p.name.as_str());
+                    errors.push(format!(
+                        "parameter `{}` is out of bounds",
+                        name.unwrap_or("?")
+                    ));
+                } else {
+                    errors.push(format!("error code {}", err.code));
+                }
+            }
+            // SAFETY: the setup callback transfers ownership of its malloc/realloc buffer.
+            unsafe { libc::free(self.errors.cast()) };
+        }
+        Err(SimError::OsdiError(format!(
+            "{stage} for `{}` failed (flags {:#x}, {} errors): {}",
+            model.name,
+            self.flags,
+            self.num_errors,
+            errors.join(", ")
+        )))
+    }
 }
 
 impl Default for OsdiInitInfoC {
@@ -575,6 +645,25 @@ impl OsdiLoadedLibrary {
     /// Loads a compiled OpenVAF `.osdi` shared library (`OSDI v0.3`, `v0.4`, or `v0.5`).
     pub fn load(path: impl AsRef<Path>) -> SimResult<Arc<Self>> {
         let p = path.as_ref();
+        let canonical = std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
+        // A DSO's logging hook is writable global state. Initialize it once
+        // while any runtime device still holds this canonical library.
+        static LOADED: OnceLock<Mutex<FxHashMap<PathBuf, Weak<OsdiLoadedLibrary>>>> =
+            OnceLock::new();
+        let mut loaded = LOADED
+            .get_or_init(Mutex::default)
+            .lock()
+            .map_err(|_| SimError::OsdiError("OSDI library registry is poisoned".into()))?;
+        loaded.retain(|_, lib| lib.strong_count() > 0);
+        if let Some(lib) = loaded.get(&canonical).and_then(Weak::upgrade) {
+            return Ok(lib);
+        }
+        let lib = Self::load_canonical(&canonical)?;
+        loaded.insert(canonical, Arc::downgrade(&lib));
+        Ok(lib)
+    }
+
+    fn load_canonical(p: &Path) -> SimResult<Arc<Self>> {
         // SAFETY: loading a user-specified OSDI shared library via `dlopen`.
         let lib = unsafe { Library::new(p) }.map_err(|e| {
             SimError::OsdiError(format!(
@@ -798,6 +887,11 @@ pub struct OsdiRuntimeDevice {
     pub model_name: String,
     lib: Arc<OsdiLoadedLibrary>,
     desc_idx: usize,
+    gmin: f64,
+    nominal_gmin: f64,
+    nominal_temp_c: f64,
+    time_invariant: bool,
+    linearization_group: Option<usize>,
     /// 8-byte-aligned backing storage for OSDI `model_data`.
     model_data: Vec<u64>,
     /// 8-byte-aligned backing storage for OSDI `inst_data`.
@@ -816,10 +910,19 @@ pub struct OsdiRuntimeDevice {
     rhs_local: Vec<f64>,
     /// Local reactive charge scratch (`len = num_nodes + 1`).
     q_local: Vec<f64>,
-    /// Local Jacobian resistive values (heap-pinned slice for OSDI pointer writes).
-    jac_r: Box<[f64]>,
-    /// Local Jacobian reactive values (heap-pinned slice for OSDI pointer writes).
-    jac_c: Box<[f64]>,
+    /// Reactive Jacobian times `v_local`, before applying the integration coefficient.
+    rhs_reactive: Vec<f64>,
+    /// Charge at the converged candidate, used by LTE and the accepted history.
+    q_sample: Vec<f64>,
+    /// Trial displacement from the local linearization point.
+    delta_v: Vec<f64>,
+    /// Time of the charge sample in `q_local` at `v_local`.
+    charge_time: Option<f64>,
+    reactive_linearization: bool,
+    /// OSDI callbacks use pointers to these cells. The boxed storage stays fixed
+    /// when the instance moves, and each instance owns its own cells.
+    jac_r: Box<[Cell<f64>]>,
+    jac_c: Box<[Cell<f64>]>,
     /// Optional OSDI state scratch vectors (when `num_states > 0`).
     prev_state: Vec<f64>,
     next_state: Vec<f64>,
@@ -849,6 +952,11 @@ impl Clone for OsdiRuntimeDevice {
             model_name: self.model_name.clone(),
             lib: Arc::clone(&self.lib),
             desc_idx: self.desc_idx,
+            gmin: self.gmin,
+            nominal_gmin: self.nominal_gmin,
+            nominal_temp_c: self.nominal_temp_c,
+            time_invariant: self.time_invariant,
+            linearization_group: self.linearization_group,
             model_data: self.model_data.clone(),
             inst_data: self.inst_data.clone(),
             node_mna: self.node_mna.clone(),
@@ -858,6 +966,11 @@ impl Clone for OsdiRuntimeDevice {
             v_local: self.v_local.clone(),
             rhs_local: self.rhs_local.clone(),
             q_local: self.q_local.clone(),
+            rhs_reactive: self.rhs_reactive.clone(),
+            q_sample: self.q_sample.clone(),
+            delta_v: self.delta_v.clone(),
+            charge_time: self.charge_time,
+            reactive_linearization: self.reactive_linearization,
             jac_r: self.jac_r.clone(),
             jac_c: self.jac_c.clone(),
             prev_state: self.prev_state.clone(),
@@ -871,9 +984,10 @@ impl Clone for OsdiRuntimeDevice {
     }
 }
 
-// SAFETY: Every `OsdiRuntimeDevice` owns private `model_data`, `inst_data`, and scratch buffers
-// with no shared mutable state; the shared `OsdiLoadedLibrary` descriptor table is immutable.
-unsafe impl Send for OsdiRuntimeDevice {}
+// SAFETY: the ABI and the Cell-backed Jacobian accumulators are writable only
+// through methods taking &mut self. Shared access can read or clone them, and
+// cloning binds the new instance's callbacks to its own private allocation.
+unsafe impl Sync for OsdiRuntimeDevice {}
 
 impl OsdiRuntimeDevice {
     /// Instantiates and initializes a live OpenVAF OSDI device, resolving collapsible internal
@@ -892,6 +1006,37 @@ impl OsdiRuntimeDevice {
         inst_params: &FxHashMap<String, f64>,
         m_mult: f64,
         temp_kelvin: f64,
+        alloc_internal: impl FnMut(&str) -> usize,
+    ) -> SimResult<Self> {
+        Self::instantiate_with_sim_params(
+            name,
+            model_name,
+            lib,
+            desc_idx,
+            external_nodes,
+            model_params,
+            inst_params,
+            m_mult,
+            temp_kelvin,
+            1e-12,
+            crate::temperature::DEFAULT_TEMP_C,
+            alloc_internal,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn instantiate_with_sim_params(
+        name: String,
+        model_name: String,
+        lib: Arc<OsdiLoadedLibrary>,
+        desc_idx: usize,
+        external_nodes: &[usize],
+        model_params: &FxHashMap<String, f64>,
+        inst_params: &FxHashMap<String, f64>,
+        m_mult: f64,
+        temp_kelvin: f64,
+        nominal_gmin: f64,
+        nominal_temp_c: f64,
         mut alloc_internal: impl FnMut(&str) -> usize,
     ) -> SimResult<Self> {
         let entry = &lib.entries[desc_idx];
@@ -929,18 +1074,14 @@ impl OsdiRuntimeDevice {
         }
 
         // 2. Call `setup_model`.
-        let sim_paras = OsdiSimParasC::default();
+        let sim_params = OsdiSimParams::new(nominal_gmin, nominal_gmin, nominal_temp_c);
+        let sim_paras = sim_params.as_abi();
         let mut init_info = OsdiInitInfoC::default();
         // SAFETY: `model_ptr` is zero-initialized and sized to `desc.model_size`.
         unsafe {
             (desc.setup_model)(ptr::null_mut(), model_ptr, &sim_paras, &mut init_info);
         }
-        if init_info.num_errors > 0 {
-            return Err(SimError::OsdiError(format!(
-                "OSDI `setup_model` for `{}` reported {} error(s)",
-                entry.meta.name, init_info.num_errors
-            )));
-        }
+        init_info.check(&format!("setup_model `{model_name}`"), &entry.meta)?;
 
         // 3. Set instance parameters (plus `$mfactor` if `m != 1.0`, and any dual model/inst params).
         if (m_mult - 1.0).abs() > 0.0 {
@@ -992,12 +1133,7 @@ impl OsdiRuntimeDevice {
                 &mut inst_init_info,
             );
         }
-        if inst_init_info.num_errors > 0 {
-            return Err(SimError::OsdiError(format!(
-                "OSDI `setup_instance` for `{name}` ({}) reported {} error(s)",
-                entry.meta.name, inst_init_info.num_errors
-            )));
-        }
+        inst_init_info.check(&format!("setup_instance `{name}`"), &entry.meta)?;
 
         // 5. Resolve collapsible internal nodes via union-find.
         let num_nodes = entry.num_nodes;
@@ -1096,6 +1232,11 @@ impl OsdiRuntimeDevice {
             model_name,
             lib: Arc::clone(&lib),
             desc_idx,
+            gmin: nominal_gmin,
+            nominal_gmin,
+            nominal_temp_c,
+            time_invariant: false,
+            linearization_group: None,
             model_data,
             inst_data,
             node_mna,
@@ -1105,8 +1246,13 @@ impl OsdiRuntimeDevice {
             v_local: vec![0.0; num_nodes + 1],
             rhs_local: vec![0.0; num_nodes + 1],
             q_local: vec![0.0; num_nodes + 1],
-            jac_r: vec![0.0; num_jac].into_boxed_slice(),
-            jac_c: vec![0.0; num_jac].into_boxed_slice(),
+            rhs_reactive: vec![0.0; num_nodes + 1],
+            q_sample: vec![0.0; num_nodes + 1],
+            delta_v: vec![0.0; num_nodes + 1],
+            charge_time: None,
+            reactive_linearization: false,
+            jac_r: vec![Cell::new(0.0); num_jac].into_boxed_slice(),
+            jac_c: vec![Cell::new(0.0); num_jac].into_boxed_slice(),
             prev_state: vec![0.0; num_states],
             next_state: vec![0.0; num_states],
             charges: vec![ChargeState::default(); num_nodes],
@@ -1134,7 +1280,7 @@ impl OsdiRuntimeDevice {
             if (je.flags & JACOBIAN_ENTRY_RESIST) != 0 {
                 let off = res_base_off + i * ptr_sz;
                 if off + ptr_sz <= inst_sz {
-                    let target: *mut f64 = &mut self.jac_r[i];
+                    let target = self.jac_r[i].as_ptr();
                     // SAFETY: `off + ptr_sz <= inst_sz`; `write_unaligned` is alignment-safe.
                     unsafe {
                         ptr::write_unaligned(inst_bytes.add(off) as *mut *mut f64, target);
@@ -1144,7 +1290,7 @@ impl OsdiRuntimeDevice {
             if (je.flags & JACOBIAN_ENTRY_REACT) != 0 && je.react_ptr_off != u32::MAX {
                 let off = je.react_ptr_off as usize;
                 if off + ptr_sz <= inst_sz {
-                    let target: *mut f64 = &mut self.jac_c[i];
+                    let target = self.jac_c[i].as_ptr();
                     // SAFETY: `off + ptr_sz <= inst_sz`.
                     unsafe {
                         ptr::write_unaligned(inst_bytes.add(off) as *mut *mut f64, target);
@@ -1155,13 +1301,15 @@ impl OsdiRuntimeDevice {
     }
 
     fn load_voltages(&mut self, voltages: &[f64]) {
+        self.charge_time = None;
+        self.reactive_linearization = false;
         self.v_local[0] = 0.0;
         for (i, &mna) in self.node_mna.iter().enumerate() {
             self.v_local[i + 1] = DeviceSoaBuffer::node_voltage(voltages, mna);
         }
     }
 
-    fn run_eval(&mut self, abstime: f64, flags: u32) -> u32 {
+    fn run_eval(&mut self, abstime: f64, flags: u32) -> SimResult<()> {
         let desc_ptr = self.lib.entries[self.desc_idx].ptr;
         // SAFETY: `desc_ptr` is valid for the lifetime of `self.lib`.
         let desc = unsafe { &*desc_ptr };
@@ -1175,8 +1323,11 @@ impl OsdiRuntimeDevice {
         } else {
             self.next_state.as_mut_ptr()
         };
+        // Generated `$simparam` code walks the sentinel-terminated arrays even for
+        // parameters with a default. Keep the arrays alive throughout the callback.
+        let sim_params = OsdiSimParams::new(self.gmin, self.nominal_gmin, self.nominal_temp_c);
         let mut sim_info = OsdiSimInfoC {
-            paras: OsdiSimParasC::default(),
+            paras: sim_params.as_abi(),
             abstime,
             prev_solve: self.v_local.as_ptr(),
             prev_state: prev_state_ptr,
@@ -1185,14 +1336,96 @@ impl OsdiRuntimeDevice {
         };
         // SAFETY: all buffers (`inst_data`, `model_data`, `v_local`, state slices) are valid and
         // live across the FFI call.
-        unsafe {
+        let ret = unsafe {
             (desc.eval)(
                 ptr::null_mut(),
                 self.inst_data.as_mut_ptr() as *mut c_void,
                 self.model_data.as_mut_ptr() as *mut c_void,
                 &mut sim_info,
             )
+        };
+        if ret & (EVAL_RET_FLAG_FATAL | EVAL_RET_FLAG_FINISH | EVAL_RET_FLAG_STOP) != 0 {
+            return Err(SimError::OsdiError(format!(
+                "device `{}` (model `{}`) stopped at t={abstime:e} (flags {ret:#x})",
+                self.name, self.model_name
+            )));
         }
+        Ok(())
+    }
+
+    pub(crate) fn set_gmin(&mut self, gmin: f64) {
+        if self.gmin != gmin {
+            self.charge_time = None;
+            self.reactive_linearization = false;
+        }
+        self.gmin = gmin;
+    }
+
+    pub(crate) fn set_time_invariant(&mut self, invariant: bool) -> bool {
+        self.time_invariant = invariant && self.prev_state.is_empty();
+        self.time_invariant
+    }
+
+    pub(crate) fn set_linearization_group(&mut self, group: usize) {
+        self.linearization_group = Some(group);
+    }
+
+    pub(crate) fn linearization_group(&self) -> Option<usize> {
+        self.linearization_group
+    }
+
+    pub(crate) fn near_linearization(&mut self, voltages: &[f64]) -> bool {
+        if !self.time_invariant || !self.reactive_linearization {
+            return false;
+        }
+        for ((delta, &base), &node) in self.delta_v[1..]
+            .iter_mut()
+            .zip(&self.v_local[1..])
+            .zip(&self.node_mna)
+        {
+            *delta = DeviceSoaBuffer::node_voltage(voltages, node) - base;
+            if !delta.is_finite() || delta.abs() > LINEARIZATION_VOLTAGE_DELTA {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// Reuses a linearization of the same model, geometry, and temperature.
+    /// DC requires coincident bias points. Transient reuse applies the charge
+    /// Jacobian to correct the small change in bias at the accepted point.
+    pub(crate) fn reuse_peer_linearization(&mut self, peer: &Self, voltages: &[f64]) -> bool {
+        let tolerance = if peer.reactive_linearization {
+            LINEARIZATION_VOLTAGE_DELTA
+        } else {
+            0.0
+        };
+        if !self
+            .node_mna
+            .iter()
+            .zip(&peer.v_local[1..])
+            .all(|(&node, &base)| {
+                (DeviceSoaBuffer::node_voltage(voltages, node) - base).abs() <= tolerance
+            })
+        {
+            return false;
+        }
+        self.v_local.copy_from_slice(&peer.v_local);
+        self.rhs_local.copy_from_slice(&peer.rhs_local);
+        for (dst, src) in self.jac_r.iter().zip(&peer.jac_r) {
+            dst.set(src.get());
+        }
+        if peer.reactive_linearization {
+            self.q_local.copy_from_slice(&peer.q_local);
+            self.rhs_reactive.copy_from_slice(&peer.rhs_reactive);
+            self.last_c_diag.copy_from_slice(&peer.last_c_diag);
+            for (dst, src) in self.jac_c.iter().zip(&peer.jac_c) {
+                dst.set(src.get());
+            }
+        }
+        self.reactive_linearization = peer.reactive_linearization;
+        self.charge_time = peer.charge_time;
+        true
     }
 
     /// Evaluates the OSDI device at `voltages`, writing linearized conductances and Norton RHS
@@ -1205,29 +1438,41 @@ impl OsdiRuntimeDevice {
         a0: f64,
         cond: &mut [f64],
         rhs: &mut [f64],
-    ) {
-        self.load_voltages(voltages);
-        self.rebind_jacobian_ptrs();
+    ) -> SimResult<()> {
+        self.linearize(voltages, transient, t_now, a0)?;
+        self.stamp(a0, cond, rhs);
+        Ok(())
+    }
 
+    pub(crate) fn linearize(
+        &mut self,
+        voltages: &[f64],
+        transient: bool,
+        t_now: f64,
+        a0: f64,
+    ) -> SimResult<()> {
         let do_react = transient && self.has_react && a0 > 0.0;
+        if do_react && self.near_linearization(voltages) {
+            return Ok(());
+        }
+        self.load_voltages(voltages);
         let mut flags = CALC_RESIST_RESIDUAL | CALC_RESIST_JACOBIAN;
         if do_react {
-            flags |= CALC_REACT_RESIDUAL | CALC_REACT_JACOBIAN | ANALYSIS_TRAN;
+            flags |= CALC_REACT_RESIDUAL | CALC_REACT_JACOBIAN;
+        }
+        flags |= if transient {
+            ANALYSIS_TRAN
         } else {
-            flags |= ANALYSIS_DC;
-        }
+            ANALYSIS_DC | ANALYSIS_STATIC
+        };
 
-        let ret = self.run_eval(t_now, flags);
-        if (ret & EVAL_RET_FLAG_FATAL) != 0 {
-            return;
-        }
+        self.run_eval(t_now, flags)?;
         if !self.next_state.is_empty() {
             self.prev_state.copy_from_slice(&self.next_state);
         }
 
         self.rhs_local.fill(0.0);
-        self.jac_r.fill(0.0);
-        self.jac_c.fill(0.0);
+        self.jac_r.iter().for_each(|v| v.set(0.0));
 
         let desc_ptr = self.lib.entries[self.desc_idx].ptr;
         // SAFETY: `desc_ptr` and all local target buffers are valid and live.
@@ -1244,106 +1489,149 @@ impl OsdiRuntimeDevice {
             (desc.load_jacobian_resist)(inst_ptr, model_ptr);
             if do_react {
                 self.q_local.fill(0.0);
+                self.jac_c.iter().for_each(|v| v.set(0.0));
                 (desc.load_residual_react)(inst_ptr, model_ptr, self.q_local.as_mut_ptr());
                 (desc.load_jacobian_react)(inst_ptr, model_ptr, 1.0);
             }
         }
 
-        // Write Jacobian conductances into `cond_buf` and accumulate `a0 * (J_c * v)` if transient.
-        let n_nodes = self.node_mna.len();
+        // Form the transient companion stamp in local buffers. Each f64 is written
+        // by just one device even when several mapped nodes collapse together.
         if do_react {
             self.last_c_diag.fill(0.0);
+            self.rhs_reactive.fill(0.0);
             for (j, &(n1, n2)) in self.jac_nodes.iter().enumerate() {
-                let c_val = self.jac_c[j];
-                let g_tot = self.jac_r[j] + a0 * c_val;
-                let slot = self.jac_cond_idx[j];
-                if slot != u32::MAX {
-                    cond[slot as usize] = g_tot;
+                let c_val = self.jac_c[j].get();
+                if n1 == n2 {
+                    self.last_c_diag[n1] += c_val.abs();
                 }
-                if n1 < n_nodes && n2 < n_nodes {
-                    if n1 == n2 {
-                        self.last_c_diag[n1] += c_val.abs();
-                    }
-                    // Add `a0 * C_{n1, n2} * v_{n2}` to `rhs_local[n1 + 1]`
-                    self.rhs_local[n1 + 1] += a0 * c_val * self.v_local[n2 + 1];
-                }
+                self.rhs_reactive[n1 + 1] += c_val * self.v_local[n2 + 1];
             }
-            for k in 0..n_nodes {
-                let slot = self.node_rhs_idx[k];
-                if slot != u32::MAX {
-                    let q_k = self.q_local[k + 1];
-                    let hist_k = self.charges[k].hist;
-                    rhs[slot as usize] = self.rhs_local[k + 1] - (a0 * q_k + hist_k);
-                }
-            }
-        } else {
+            self.charge_time = Some(t_now);
+            self.reactive_linearization = true;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn stamp(&self, a0: f64, cond: &mut [f64], rhs: &mut [f64]) {
+        if self.reactive_linearization {
             for (j, &slot) in self.jac_cond_idx.iter().enumerate() {
                 if slot != u32::MAX {
-                    cond[slot as usize] = self.jac_r[j];
+                    cond[slot as usize] = self.jac_r[j].get() + a0 * self.jac_c[j].get();
                 }
             }
             for (k, &slot) in self.node_rhs_idx.iter().enumerate() {
                 if slot != u32::MAX {
-                    rhs[slot as usize] = self.rhs_local[k + 1];
+                    let state = &self.charges[k];
+                    let delta_q = self.q_local[k + 1] - state.q_prev;
+                    rhs[slot as usize] = self.rhs_local[k + 1]
+                        + a0 * (self.rhs_reactive[k + 1] - delta_q)
+                        - state.hist;
+                }
+            }
+        } else {
+            for (&slot, value) in self.jac_cond_idx.iter().zip(&self.jac_r) {
+                if slot != u32::MAX {
+                    cond[slot as usize] = value.get();
+                }
+            }
+            for (&slot, &value) in self.node_rhs_idx.iter().zip(&self.rhs_local[1..]) {
+                if slot != u32::MAX {
+                    rhs[slot as usize] = value;
                 }
             }
         }
     }
 
-    /// Initializes per-node charge histories at the DC operating point `x`.
-    pub fn start_charges(&mut self, x: &[f64]) {
-        if !self.has_react {
-            return;
-        }
+    fn sample_charge(&mut self, x: &[f64], t: f64, analysis: u32) -> SimResult<()> {
         self.load_voltages(x);
-        self.run_eval(0.0, CALC_REACT_RESIDUAL | ANALYSIS_DC);
+        self.run_eval(t, CALC_REACT_RESIDUAL | analysis)?;
         self.q_local.fill(0.0);
         let desc_ptr = self.lib.entries[self.desc_idx].ptr;
-        // SAFETY: `desc_ptr`, `inst_data`, `model_data`, and `q_local` are valid.
+        // SAFETY: `desc_ptr` and the instance, model and charge buffers remain live across the call.
         unsafe {
-            let desc = &*desc_ptr;
-            (desc.load_residual_react)(
-                self.inst_data.as_mut_ptr() as *mut c_void,
-                self.model_data.as_mut_ptr() as *mut c_void,
+            ((*desc_ptr).load_residual_react)(
+                self.inst_data.as_mut_ptr().cast(),
+                self.model_data.as_mut_ptr().cast(),
                 self.q_local.as_mut_ptr(),
             );
         }
+        self.charge_time = Some(t);
+        Ok(())
+    }
+
+    /// Initializes per-node charge histories at the DC operating point `x`.
+    pub fn start_charges(&mut self, x: &[f64]) -> SimResult<()> {
+        if !self.has_react {
+            return Ok(());
+        }
+        self.sample_charge(x, 0.0, ANALYSIS_TRAN | ANALYSIS_IC | ANALYSIS_STATIC)?;
+        self.q_sample.copy_from_slice(&self.q_local);
         for (k, st) in self.charges.iter_mut().enumerate() {
             st.start(self.q_local[k + 1]);
         }
+        Ok(())
     }
 
     /// Updates per-node charge integration histories for the next transient step.
-    pub fn set_charge_history(&mut self, a1: f64, a2: f64, uses_rate: bool) {
+    pub fn set_charge_history(&mut self, _a1: f64, a2: f64, uses_rate: bool) {
         if !self.has_react {
             return;
         }
         for st in &mut self.charges {
-            st.set_hist(a1, a2, uses_rate);
+            // Since a0 + a1 + a2 = 0, integrate differences from q_prev.
+            // This avoids scaling two nearly equal normalized NQS charges by 1/h.
+            st.hist = a2 * (st.q_prev2 - st.q_prev) - if uses_rate { st.i_prev } else { 0.0 };
         }
     }
 
-    /// Commits accepted reactive charges at solution `x` with leading coefficient `a0`.
-    pub fn commit_charges(&mut self, x: &[f64], a0: f64) {
+    /// Refreshes the charge sample if Newton returned an iterate newer than the
+    /// last device evaluation. The LTE estimate and commit both use this sample.
+    pub(crate) fn refresh_charges(&mut self, x: &[f64], t: f64) -> SimResult<()> {
+        if !self.has_react {
+            return Ok(());
+        }
+        if self.near_linearization(x) {
+            self.q_sample.copy_from_slice(&self.q_local);
+            // Correct the cached charge with the same conservative Jacobian
+            // as the stamp. The omitted term is second order in delta_v.
+            for (j, &(row, col)) in self.jac_nodes.iter().enumerate() {
+                self.q_sample[row + 1] += self.jac_c[j].get() * self.delta_v[col + 1];
+            }
+            return Ok(());
+        }
+        let latest = self.charge_time == Some(t)
+            && self
+                .node_mna
+                .iter()
+                .zip(&self.v_local[1..])
+                .all(|(&mna, &v)| DeviceSoaBuffer::node_voltage(x, mna).to_bits() == v.to_bits());
+        if !latest {
+            self.sample_charge(x, t, ANALYSIS_TRAN)?;
+        }
+        self.q_sample.copy_from_slice(&self.q_local);
+        Ok(())
+    }
+
+    /// Commits the charges sampled at the accepted point with leading coefficient `a0`.
+    pub(crate) fn commit_sampled_charges(&mut self, a0: f64) {
         if !self.has_react {
             return;
         }
-        self.load_voltages(x);
-        self.run_eval(0.0, CALC_REACT_RESIDUAL | ANALYSIS_TRAN);
-        self.q_local.fill(0.0);
-        let desc_ptr = self.lib.entries[self.desc_idx].ptr;
-        // SAFETY: `desc_ptr`, `inst_data`, `model_data`, and `q_local` are valid.
-        unsafe {
-            let desc = &*desc_ptr;
-            (desc.load_residual_react)(
-                self.inst_data.as_mut_ptr() as *mut c_void,
-                self.model_data.as_mut_ptr() as *mut c_void,
-                self.q_local.as_mut_ptr(),
-            );
-        }
         for (k, st) in self.charges.iter_mut().enumerate() {
-            st.commit(self.q_local[k + 1], a0);
+            let q = self.q_sample[k + 1];
+            st.i_prev = a0 * (q - st.q_prev) + st.hist;
+            st.q_prev3 = st.q_prev2;
+            st.q_prev2 = st.q_prev;
+            st.q_prev = q;
         }
+    }
+
+    /// Commits accepted reactive charges at solution `x` at time zero with coefficient `a0`.
+    pub fn commit_charges(&mut self, x: &[f64], a0: f64) -> SimResult<()> {
+        self.refresh_charges(x, 0.0)?;
+        self.commit_sampled_charges(a0);
+        Ok(())
     }
 
     /// Yields `(q, q_n, q_{n-1}, q_{n-2}, c_est)` for each reactive node (for LTE step control).
@@ -1354,7 +1642,7 @@ impl OsdiRuntimeDevice {
         for (k, st) in self.charges.iter().enumerate() {
             if self.node_mna[k] > 0 {
                 f(
-                    self.q_local[k + 1],
+                    self.q_sample[k + 1],
                     st.q_prev,
                     st.q_prev2,
                     st.q_prev3,
@@ -1366,14 +1654,13 @@ impl OsdiRuntimeDevice {
 
     /// Evaluates the small-signal reactive capacitance matrix $C$ at DC operating point `x`
     /// for `.ac` analysis, returning `(row_mna_0based, col_mna_0based, c_val)` triplets.
-    pub fn eval_ac_capacitance(&mut self, x: &[f64]) -> Vec<(usize, usize, f64)> {
+    pub fn eval_ac_capacitance(&mut self, x: &[f64]) -> SimResult<Vec<(usize, usize, f64)>> {
         if !self.has_react {
-            return Vec::new();
+            return Ok(Vec::new());
         }
         self.load_voltages(x);
-        self.rebind_jacobian_ptrs();
-        self.run_eval(0.0, CALC_REACT_JACOBIAN | ANALYSIS_AC);
-        self.jac_c.fill(0.0);
+        self.run_eval(0.0, CALC_REACT_JACOBIAN | ANALYSIS_AC)?;
+        self.jac_c.iter().for_each(|v| v.set(0.0));
         let desc_ptr = self.lib.entries[self.desc_idx].ptr;
         // SAFETY: `desc_ptr` and `jac_c` pointers are valid.
         unsafe {
@@ -1386,7 +1673,7 @@ impl OsdiRuntimeDevice {
         }
         let mut out = Vec::new();
         for (j, &(n1, n2)) in self.jac_nodes.iter().enumerate() {
-            let c = self.jac_c[j];
+            let c = self.jac_c[j].get();
             if c != 0.0 {
                 let r_mna = self.node_mna[n1];
                 let c_mna = self.node_mna[n2];
@@ -1395,18 +1682,18 @@ impl OsdiRuntimeDevice {
                 }
             }
         }
-        out
+        Ok(out)
     }
 
     /// Evaluates OSDI noise spectral densities at frequency `freq` (Hz) for `.noise` analysis,
     /// returning `(node_1_mna, node_2_mna, psd_a2_per_hz)` for each noise source.
-    pub fn eval_noise(&mut self, x: &[f64], freq: f64) -> Vec<(usize, usize, f64)> {
+    pub fn eval_noise(&mut self, x: &[f64], freq: f64) -> SimResult<Vec<(usize, usize, f64)>> {
         let num_noise = self.lib.entries[self.desc_idx].noise_pairs.len();
         if num_noise == 0 {
-            return Vec::new();
+            return Ok(Vec::new());
         }
         self.load_voltages(x);
-        self.run_eval(0.0, CALC_NOISE | ANALYSIS_NOISE);
+        self.run_eval(0.0, CALC_NOISE | ANALYSIS_NOISE)?;
         let mut dens = vec![0.0_f64; num_noise];
         let desc_ptr = self.lib.entries[self.desc_idx].ptr;
         // SAFETY: `desc_ptr`, `inst_data`, `model_data`, and `dens` (`len == num_noise_src`) are valid.
@@ -1419,7 +1706,7 @@ impl OsdiRuntimeDevice {
                 dens.as_mut_ptr(),
             );
         }
-        self.lib.entries[self.desc_idx]
+        Ok(self.lib.entries[self.desc_idx]
             .noise_pairs
             .iter()
             .zip(dens)
@@ -1430,7 +1717,7 @@ impl OsdiRuntimeDevice {
                     None
                 }
             })
-            .collect()
+            .collect())
     }
 }
 

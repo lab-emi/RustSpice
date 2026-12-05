@@ -121,6 +121,10 @@ pub fn intrinsic_mosfet_kernel(
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct DeviceSoaBuffer {
     pub num_nodes: usize,
+    /// OSDI local unknowns are at the end of the node block and can carry
+    /// scaled charges or currents as well as voltages.
+    #[serde(default)]
+    pub osdi_internal_nodes: usize,
     pub mna_dim: usize,
     pub gmin: f64,
     /// Junction `gmin` of the deck (`.options gmin`, default 1e-12 S); `gmin` rises above it only during gmin
@@ -1337,8 +1341,10 @@ pub fn compile_netlist(netlist: &Netlist) -> SimResult<CompiledTopology> {
     }
 
     // Instantiate live OpenVAF OSDI devices (resolving collapsible internal nodes before finalizing `num_nodes`).
+    let node_count_before_osdi = node_names.len();
     let mut osdi_compiled: Vec<crate::osdi::OsdiRuntimeDevice> =
         Vec::with_capacity(netlist.osdi_devices.len());
+    let mut osdi_groups = rustc_hash::FxHashMap::default();
     if !netlist.osdi_devices.is_empty() {
         let mut loaded_libs = Vec::with_capacity(netlist.osdi_libraries.len());
         for path in &netlist.osdi_libraries {
@@ -1365,7 +1371,7 @@ pub fn compile_netlist(netlist: &Netlist) -> SimResult<CompiledTopology> {
                 })?;
             let (t_kelvin, _) =
                 device_temperatures(netlist, &inst.name, inst.temp, inst.dtemp, None)?;
-            let dev = crate::osdi::OsdiRuntimeDevice::instantiate(
+            let mut dev = crate::osdi::OsdiRuntimeDevice::instantiate_with_sim_params(
                 inst.name.clone(),
                 mcard.name.clone(),
                 lib,
@@ -1375,10 +1381,30 @@ pub fn compile_netlist(netlist: &Netlist) -> SimResult<CompiledTopology> {
                 &inst.params,
                 inst.m,
                 t_kelvin,
+                netlist.gmin.unwrap_or(1e-12),
+                netlist.tnom.unwrap_or(crate::temperature::DEFAULT_TEMP_C),
                 |nname| internal_node(&mut node_names, format!("{}#{nname}", inst.name)),
             )?;
+            if dev.set_time_invariant(netlist.osdi_time_invariant) {
+                let mut params: Vec<_> =
+                    inst.params.iter().map(|(k, v)| (k, v.to_bits())).collect();
+                params.sort_unstable();
+                let ground: Vec<_> = dev.node_mna.iter().map(|&node| node == 0).collect();
+                let key = (
+                    &inst.model,
+                    params,
+                    inst.m.to_bits(),
+                    t_kelvin.to_bits(),
+                    ground,
+                );
+                let id = osdi_groups.len();
+                dev.set_linearization_group(*osdi_groups.entry(key).or_insert(id));
+            }
             osdi_compiled.push(dev);
         }
+    }
+    if !osdi_groups.is_empty() {
+        osdi_compiled.sort_by_key(crate::osdi::OsdiRuntimeDevice::linearization_group);
     }
 
     let num_b_vsrc = netlist.behaviors.iter().filter(|b| b.is_voltage).count();
@@ -1399,6 +1425,7 @@ pub fn compile_netlist(netlist: &Netlist) -> SimResult<CompiledTopology> {
 
     let mut soa = DeviceSoaBuffer {
         num_nodes,
+        osdi_internal_nodes: node_names.len() - node_count_before_osdi,
         mna_dim,
         gmin: netlist.gmin.unwrap_or(1e-12),
         gmin_nominal: netlist.gmin.unwrap_or(1e-12),

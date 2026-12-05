@@ -337,7 +337,7 @@ impl ComputeBackend for CpuSimdBackend {
         // Evaluate nonlinear semiconductor devices via SIMD
         let diodes_limited = self.eval_diodes(state, voltages);
         self.eval_mosfets(state, voltages);
-        let ext_limited = state.evaluate_ext_devices(voltages);
+        let ext_limited = state.evaluate_ext_devices(voltages)?;
         state.limiter_active = diodes_limited || ext_limited;
 
         Ok(())

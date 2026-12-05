@@ -316,7 +316,7 @@ impl ComplexAcSystem {
 
         // 7. Live OpenVAF OSDI reactive Jacobians
         for dev in &mut soa.ext.osdi {
-            for (r, c, val) in dev.eval_ac_capacitance(x_op) {
+            for (r, c, val) in dev.eval_ac_capacitance(x_op)? {
                 entries[c].entry(r).or_insert((0.0, 0.0)).1 += val;
             }
         }
@@ -797,7 +797,7 @@ pub fn solve_noise_analysis(
         }
         // OSDI frequency-dependent noise sources (thermal + shot + 1/f flicker)
         for dev in &mut topology.soa.ext.osdi {
-            for (p, n, s_i) in dev.eval_noise(&op.solution, f) {
+            for (p, n, s_i) in dev.eval_noise(&op.solution, f)? {
                 s_v_out += transfer_sq(&lambda, p, n) * s_i;
             }
         }

@@ -625,6 +625,13 @@ impl AdaptiveSparseSolver {
 
     /// Compiles an [`AdaptiveSparseSolver`] tailored to the sparsity structure of `initial_csc`.
     pub fn compile(initial_csc: &CscMatrix<f64>) -> SimResult<Self> {
+        Self::compile_for_circuit(initial_csc, false)
+    }
+
+    pub(crate) fn compile_for_circuit(
+        initial_csc: &CscMatrix<f64>,
+        has_osdi: bool,
+    ) -> SimResult<Self> {
         let dim = initial_csc.nrows;
         let dense_lu = if dim <= Self::MAX_DENSE_DIM {
             Some(DenseLu::new(dim))
@@ -660,9 +667,12 @@ impl AdaptiveSparseSolver {
         // Dense-front 3D grids (single coupled block with avg off-diagonal degree >= 5.0 and
         // size >= 400) benefit from BLAS-3 supernodal panels and route directly to `FaerSupernodal`.
         let klu_try = CircuitSparseLu::try_new(initial_csc).ok();
-        let prefer_supernodal = klu_try.as_ref().is_some_and(|k| {
-            k.stats.max_block_dim >= 400 && k.stats.max_block_avg_offdiag_deg >= 5.0
-        });
+        // Compact-model terminal and internal stamps make many short dense
+        // rows in otherwise sparse circuits, even when they share a supply.
+        let prefer_supernodal = !has_osdi
+            && klu_try.as_ref().is_some_and(|k| {
+                k.stats.max_block_dim >= 400 && k.stats.max_block_avg_offdiag_deg >= 5.0
+            });
         if !prefer_supernodal {
             if let Some(klu_cache) = klu_try {
                 return Ok(Self {
