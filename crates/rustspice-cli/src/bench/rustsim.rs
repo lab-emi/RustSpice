@@ -271,43 +271,148 @@ pub fn parse_vm_status(text: &str) -> VmStatus {
     v
 }
 
-/// Memory status of `pid` from `/proc/<pid>/status`; `None` when the process is gone or unreadable.
+/// Memory status of `pid`: `/proc/<pid>/status` on Linux, `proc_pid_rusage` (`RUSAGE_INFO_V4`) on macOS;
+/// `None` when the process is gone or unreadable.
+#[cfg(target_os = "linux")]
 pub fn read_vm_status(pid: u32) -> Option<VmStatus> {
     let text = std::fs::read_to_string(format!("/proc/{pid}/status")).ok()?;
     Some(parse_vm_status(&text))
 }
 
-/// `/proc/self/cmdline` of the harness, read once. A child that has not yet switched to its own address space shows
+#[cfg(target_os = "macos")]
+pub fn read_vm_status(pid: u32) -> Option<VmStatus> {
+    let mut info: libc::rusage_info_v4 = unsafe { std::mem::zeroed() };
+    // SAFETY: `info` is a properly aligned `rusage_info_v4` matching `RUSAGE_INFO_V4`.
+    let rc = unsafe {
+        libc::proc_pid_rusage(
+            pid as libc::c_int,
+            libc::RUSAGE_INFO_V4,
+            (&mut info as *mut libc::rusage_info_v4).cast::<libc::rusage_info_t>(),
+        )
+    };
+    if rc != 0 {
+        return None;
+    }
+    let rss = info.ri_phys_footprint / 1024;
+    let hwm = info
+        .ri_lifetime_max_phys_footprint
+        .max(info.ri_phys_footprint)
+        / 1024;
+    if hwm == 0 && rss == 0 {
+        return None;
+    }
+    Some(VmStatus {
+        hwm_kib: Some(hwm),
+        rss_kib: Some(rss),
+    })
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+pub fn read_vm_status(_pid: u32) -> Option<VmStatus> {
+    None
+}
+
+/// Command-line bytes for `pid`: `/proc/<pid>/cmdline` on Linux, `KERN_PROCARGS2` argv slice on macOS.
+#[cfg(target_os = "linux")]
+fn read_proc_cmdline(pid: u32) -> Option<Vec<u8>> {
+    std::fs::read(format!("/proc/{pid}/cmdline")).ok()
+}
+
+#[cfg(target_os = "macos")]
+fn read_proc_cmdline(pid: u32) -> Option<Vec<u8>> {
+    let mut mib = [libc::CTL_KERN, libc::KERN_PROCARGS2, pid as libc::c_int];
+    let mut size: libc::size_t = 0;
+    // SAFETY: querying required buffer length with a null output pointer.
+    if unsafe {
+        libc::sysctl(
+            mib.as_mut_ptr(),
+            mib.len() as libc::c_uint,
+            std::ptr::null_mut(),
+            &mut size,
+            std::ptr::null_mut(),
+            0,
+        )
+    } != 0
+        || size < 4
+    {
+        return None;
+    }
+    let mut buf = vec![0u8; size];
+    // SAFETY: `buf` has length `size` bytes and `mib` is valid for 3 elements.
+    if unsafe {
+        libc::sysctl(
+            mib.as_mut_ptr(),
+            mib.len() as libc::c_uint,
+            buf.as_mut_ptr().cast::<libc::c_void>(),
+            &mut size,
+            std::ptr::null_mut(),
+            0,
+        )
+    } != 0
+        || size < 4
+    {
+        return None;
+    }
+    buf.truncate(size);
+    let argc = i32::from_ne_bytes(buf[..4].try_into().ok()?);
+    if argc <= 0 {
+        return None;
+    }
+    // Skip exec_path and NUL padding between exec_path and argv[0].
+    let mut pos = 4;
+    while pos < buf.len() && buf[pos] != 0 {
+        pos += 1;
+    }
+    while pos < buf.len() && buf[pos] == 0 {
+        pos += 1;
+    }
+    let start = pos;
+    let mut args_seen = 0i32;
+    while pos < buf.len() && args_seen < argc {
+        if buf[pos] == 0 {
+            args_seen += 1;
+        }
+        pos += 1;
+    }
+    (pos > start).then(|| buf[start..pos].to_vec())
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+fn read_proc_cmdline(_pid: u32) -> Option<Vec<u8>> {
+    None
+}
+
+/// Command-line bytes of the harness, read once. A child that has not yet switched to its own address space shows
 /// exactly this (the argument area lives in the address space it still shares with, or has copied from, the parent).
 fn own_cmdline() -> &'static [u8] {
     static OWN: OnceLock<Vec<u8>> = OnceLock::new();
-    OWN.get_or_init(|| std::fs::read("/proc/self/cmdline").unwrap_or_default())
+    OWN.get_or_init(|| read_proc_cmdline(std::process::id()).unwrap_or_default())
 }
 
 /// Memory status of a child, or `None` when the child's own address space was not provably the one read.
 ///
-/// The status read is bracketed by two reads of `/proc/<pid>/cmdline`, which are served from the same address space as
-/// `VmHWM`. The sample is accepted only when both are equal, non-empty, and differ from the harness's own command
-/// line: the switch from the parent's to the child's address space happens once and in that direction, so a status
-/// read before it is always preceded by a command line equal to the parent's, and a read after it is bracketed by the
-/// child's. A child whose command line is identical to the harness's cannot be told apart and has no samples (an
+/// The status read is bracketed by two reads of the child's command line, which are served from the same address space
+/// as the memory counters. The sample is accepted only when both are equal, non-empty, and differ from the harness's
+/// own command line: the switch from the parent's to the child's address space happens once and in that direction, so a
+/// status read before it is always preceded by a command line equal to the parent's, and a read after it is bracketed
+/// by the child's. A child whose command line is identical to the harness's cannot be told apart and has no samples (an
 /// honest `None`, never the parent's number).
 pub fn sample_child(pid: u32) -> Option<VmStatus> {
     let own = own_cmdline();
     if own.is_empty() {
         return None;
     }
-    let path = format!("/proc/{pid}/cmdline");
-    let before = std::fs::read(&path).ok()?;
+    let before = read_proc_cmdline(pid)?;
     if before.is_empty() || before == own {
         return None;
     }
     let status = read_vm_status(pid)?;
-    let after = std::fs::read(&path).ok()?;
+    let after = read_proc_cmdline(pid)?;
     (after == before).then_some(status)
 }
 
 /// One-minute load average, if available.
+#[cfg(target_os = "linux")]
 pub fn loadavg() -> Option<f64> {
     std::fs::read_to_string("/proc/loadavg")
         .ok()?
@@ -315,6 +420,14 @@ pub fn loadavg() -> Option<f64> {
         .next()?
         .parse()
         .ok()
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn loadavg() -> Option<f64> {
+    let mut avg = [0.0_f64; 1];
+    // SAFETY: `avg` holds at least 1 `c_double` element as requested.
+    let rc = unsafe { libc::getloadavg(avg.as_mut_ptr(), 1) };
+    (rc == 1 && avg[0].is_finite()).then_some(avg[0])
 }
 
 /// Number of `sched_setaffinity` calls that failed while pinning a child (the child then ran unpinned): a report
@@ -326,7 +439,8 @@ pub fn pin_failures() -> u32 {
     PIN_FAILURES.load(Ordering::Relaxed)
 }
 
-/// CPUs this process may run on (`sched_getaffinity`), ascending.
+/// CPUs this process may run on (`sched_getaffinity` on Linux), ascending.
+#[cfg(target_os = "linux")]
 pub fn allowed_cpus() -> Vec<usize> {
     unsafe {
         let mut set: libc::cpu_set_t = std::mem::zeroed();
@@ -339,25 +453,39 @@ pub fn allowed_cpus() -> Vec<usize> {
     }
 }
 
+#[cfg(not(target_os = "linux"))]
+pub fn allowed_cpus() -> Vec<usize> {
+    Vec::new()
+}
+
 /// `Ok` when `cpu` is a CPU this process is allowed to run on (a pin outside the caller's own mask would escape it,
 /// an index at or above `CPU_SETSIZE` aborts inside `CPU_SET`).
 pub fn validate_pin_cpu(cpu: usize) -> Result<(), String> {
-    let allowed = allowed_cpus();
-    if allowed.is_empty() {
-        return Err("cannot read this process's CPU affinity mask".to_string());
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = cpu;
+        Err("CPU pinning (`--pin-cpu`) is only supported on Linux".to_string())
     }
-    if allowed.contains(&cpu) {
-        Ok(())
-    } else {
-        let first = allowed.first().copied().unwrap_or(0);
-        let last = allowed.last().copied().unwrap_or(0);
-        Err(format!(
-            "CPU {cpu} is not in this process's allowed set ({} CPUs, {first}..={last})",
-            allowed.len()
-        ))
+    #[cfg(target_os = "linux")]
+    {
+        let allowed = allowed_cpus();
+        if allowed.is_empty() {
+            return Err("cannot read this process's CPU affinity mask".to_string());
+        }
+        if allowed.contains(&cpu) {
+            Ok(())
+        } else {
+            let first = allowed.first().copied().unwrap_or(0);
+            let last = allowed.last().copied().unwrap_or(0);
+            Err(format!(
+                "CPU {cpu} is not in this process's allowed set ({} CPUs, {first}..={last})",
+                allowed.len()
+            ))
+        }
     }
 }
 
+#[cfg(target_os = "linux")]
 fn with_thread_affinity<T>(cpu: Option<usize>, f: impl FnOnce() -> T) -> T {
     let Some(cpu) = cpu else { return f() };
     if cpu >= libc::CPU_SETSIZE as usize {
@@ -382,8 +510,17 @@ fn with_thread_affinity<T>(cpu: Option<usize>, f: impl FnOnce() -> T) -> T {
     }
 }
 
+#[cfg(not(target_os = "linux"))]
+fn with_thread_affinity<T>(cpu: Option<usize>, f: impl FnOnce() -> T) -> T {
+    if cpu.is_some() {
+        PIN_FAILURES.fetch_add(1, Ordering::Relaxed);
+    }
+    f()
+}
+
 /// Keep the calling (helper) thread off `cpu`: the watchdog and the pipe readers must not compete with a pinned
 /// child for its core.
+#[cfg(target_os = "linux")]
 fn avoid_cpu(cpu: Option<usize>) {
     let Some(cpu) = cpu else { return };
     if cpu >= libc::CPU_SETSIZE as usize {
@@ -404,6 +541,9 @@ fn avoid_cpu(cpu: Option<usize>) {
     }
 }
 
+#[cfg(not(target_os = "linux"))]
+fn avoid_cpu(_cpu: Option<usize>) {}
+
 /// Polling interval of the watchdog: dense while the process is young (a start-up-dominated run lives a few
 /// milliseconds and its peak is made early), sparser later (cheap for long runs).
 fn poll_interval(age: Duration) -> Duration {
@@ -423,8 +563,8 @@ fn kill_group(pid: i32) {
     }
 }
 
-/// Direct children of `pid`'s main thread (`/proc/<pid>/task/<pid>/children`; empty when the kernel does not
-/// provide the file, which degrades to "leader only").
+/// Direct children of `pid`'s main thread (`/proc/<pid>/task/<pid>/children` on Linux, `proc_listchildpids` on macOS).
+#[cfg(target_os = "linux")]
 fn children_of(pid: u32) -> Vec<u32> {
     std::fs::read_to_string(format!("/proc/{pid}/task/{pid}/children"))
         .map(|s| {
@@ -433,6 +573,36 @@ fn children_of(pid: u32) -> Vec<u32> {
                 .collect()
         })
         .unwrap_or_default()
+}
+
+#[cfg(target_os = "macos")]
+fn children_of(pid: u32) -> Vec<u32> {
+    let mut buf = [0 as libc::pid_t; 64];
+    let byte_len = std::mem::size_of_val(&buf) as libc::c_int;
+    // SAFETY: `buf` is a writable array of `pid_t` of size `byte_len` bytes.
+    // `proc_listchildpids` returns the number of `pid_t` entries written (not bytes).
+    let n = unsafe {
+        libc::proc_listchildpids(
+            pid as libc::pid_t,
+            buf.as_mut_ptr().cast::<libc::c_void>(),
+            byte_len,
+        )
+    };
+    if n <= 0 {
+        return Vec::new();
+    }
+    let count = (n as usize).min(buf.len());
+    buf[..count]
+        .iter()
+        .copied()
+        .filter(|&p| p > 0)
+        .map(|p| p as u32)
+        .collect()
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+fn children_of(_pid: u32) -> Vec<u32> {
+    Vec::new()
 }
 
 /// Peak-memory sample of a child: the leader's `VmHWM` ([`sample_child`]) and, when `with_children`, the largest
@@ -555,8 +725,20 @@ pub fn install_termination_cleanup() {
     static ONCE: Once = Once::new();
     ONCE.call_once(|| unsafe {
         let mut fds = [0 as libc::c_int; 2];
-        if libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC) != 0 {
-            return;
+        #[cfg(target_os = "linux")]
+        {
+            if libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC) != 0 {
+                return;
+            }
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            if libc::pipe(fds.as_mut_ptr()) != 0 {
+                return;
+            }
+            for &fd in &fds {
+                let _ = libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC);
+            }
         }
         let rd = fds[0];
         WAKE_FD.store(fds[1], Ordering::Release);
@@ -647,14 +829,17 @@ pub fn run_guarded(cmd: &mut Command, lim: &Limits) -> Result<ChildRun, SpawnErr
         let parent = std::process::id() as libc::pid_t;
         unsafe {
             cmd.pre_exec(move || {
-                // best effort: a failing prctl only means that the child can outlive a dying harness
-                libc::prctl(
-                    libc::PR_SET_PDEATHSIG,
-                    libc::SIGKILL as libc::c_ulong,
-                    0,
-                    0,
-                    0,
-                );
+                #[cfg(target_os = "linux")]
+                {
+                    // best effort: a failing prctl only means that the child can outlive a dying harness
+                    libc::prctl(
+                        libc::PR_SET_PDEATHSIG,
+                        libc::SIGKILL as libc::c_ulong,
+                        0,
+                        0,
+                        0,
+                    );
+                }
                 // the harness may have died before the call: PDEATHSIG is only delivered for a later death
                 if libc::getppid() != parent {
                     libc::_exit(137);
@@ -677,6 +862,7 @@ pub fn run_guarded(cmd: &mut Command, lim: &Limits) -> Result<ChildRun, SpawnErr
         // a termination signal arrived between the start and the registration: this child is not on the list
         kill_group(pid);
     }
+    #[cfg(target_os = "linux")]
     if let Some(kib) = lim.max_rss_kib {
         // Belt and braces against a single huge allocation: address-space cap at 4x the RSS cap (>= 8 GiB).
         let bytes = (kib.saturating_mul(4 * 1024)).max(8u64 << 30);
@@ -1177,7 +1363,9 @@ impl RsRun {
 }
 
 pub fn load_plots(run: &RsRun) -> Result<Vec<Plot>, String> {
-    rawfile::read_file(&run.raw_path).map_err(|e| e.to_string())
+    rawfile::read_file_with_complex_keep(&run.raw_path, None)
+        .map(|l| l.plots)
+        .map_err(|e| e.to_string())
 }
 
 #[cfg(test)]
@@ -1283,6 +1471,7 @@ mod tests {
         assert_eq!(r.exit, Exit::RssCap, "{r:?}");
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn pinning_applies_to_child_and_is_restored() {
         let allowed = || unsafe {
@@ -1439,6 +1628,7 @@ mod tests {
     /// parent's address space (the vfork-style `exec` wakes the parent before it switches the child to the new
     /// one), so a `/proc/<pid>/status` read in that window reports the PARENT's `VmHWM`. Pinned to the parent's CPU
     /// the window is wide, and a single such sample poisons the maximum.
+    #[cfg(target_os = "linux")]
     #[test]
     fn pinned_children_of_a_fat_parent_never_report_the_parents_footprint() {
         let fat = fatten(256);
@@ -1617,7 +1807,7 @@ mod tests {
         let mut c = Command::new("sh");
         c.args([
             "-c",
-            "echo hello-out; echo hello-err >&2; setsid sleep 4 & sleep 0.2; exit 1",
+            "echo hello-out; echo hello-err >&2; python3 -c 'import os, time; os.setsid(); time.sleep(4)' & sleep 0.2; exit 1",
         ]);
         let t = Instant::now();
         let r = run_guarded(&mut c, &limits(20)).unwrap();
@@ -1674,6 +1864,7 @@ mod tests {
 
     /// ER-process-06: an index at or above CPU_SETSIZE aborted the harness inside `CPU_SET`; a CPU outside the
     /// allowed set was ignored while the report said "pinned".
+    #[cfg(target_os = "linux")]
     #[test]
     fn pin_cpu_is_validated_and_a_failed_pin_is_counted_not_hidden() {
         let allowed = allowed_cpus();

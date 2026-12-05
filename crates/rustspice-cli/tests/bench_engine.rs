@@ -67,14 +67,14 @@ R2 a b
 .end
 ";
 
-const CLAMP_STACK: &str = "Two stacked 5 V sources feeding R + behavioural source
+const CLAMP_STACK: &str = "Two stacked 5 V sources feeding R + unsupported POLY(2) source
 * bench.id: clamp_rail
 * bench.group: capability
 * bench.known_gap: clamp-rail
-* bench.gap.note: Newton clamps node voltages to the DC source range
+* bench.gap.note: POLY(2) controlled sources are intentionally refused loudly
 V1 a 0 DC 5
 V2 b a DC 5
-B1 c 0 V=v(b)
+E1 c 0 POLY(2) a 0 b 0 0 1 1
 R1 c 0 1k
 .op
 .end
@@ -348,7 +348,7 @@ fn failing_case_without_known_gap_fails_the_run() {
             .replace("clamp_rail", "clamp_nogap")
             .replace("* bench.known_gap: clamp-rail\n", "")
             .replace(
-                "* bench.gap.note: Newton clamps node voltages to the DC source range\n",
+                "* bench.gap.note: POLY(2) controlled sources are intentionally refused loudly\n",
                 "",
             ),
     );
@@ -955,7 +955,7 @@ fn the_rss_estimate_is_compared_with_the_rustspice_child_alone() {
     let dir = scratch("rss_est");
     let cases = dir.join("cases");
     std::fs::create_dir_all(&cases).unwrap();
-    put(&cases, "est_small.sp", &mk("est_small", Some(3)));
+    put(&cases, "est_small.sp", &mk("est_small", Some(1)));
     put(&cases, "est_mid.sp", &mk("est_mid", Some(8)));
     put(&cases, "est_big.sp", &mk("est_big", Some(200)));
     put(&cases, "est_none.sp", &mk("est_none", None));
@@ -976,10 +976,10 @@ fn the_rss_estimate_is_compared_with_the_rustspice_child_alone() {
         .as_u64()
         .expect("ngspice peak reported separately");
     let rs_kib = mid["rustspice_kib"].as_u64().expect("rustspice peak");
-    if cfg!(debug_assertions) {
-        // an unoptimised RustSpice starts at about 17 MiB, above ngspice's 14 MiB, so no estimate separates the two
+    if cfg!(debug_assertions) || !cfg!(target_os = "linux") {
+        // an unoptimised RustSpice or non-Linux memory counter can shift the fixed 8 MiB separator between tools
         eprintln!(
-            "the 'estimate vs rustspice alone' premise needs an optimised build (rustspice {rs_kib} KiB, ngspice {ng_kib} KiB): run `cargo test --release`"
+            "the fixed 8 MiB separator premise needs an optimised Linux build (rustspice {rs_kib} KiB, ngspice {ng_kib} KiB)"
         );
     } else {
         assert!(
@@ -991,7 +991,7 @@ fn the_rss_estimate_is_compared_with_the_rustspice_child_alone() {
     }
     assert_eq!(case(&v, "est_big")["rss"]["est_status"], "within_estimate");
     assert_eq!(case(&v, "est_none")["rss"]["est_status"], "no_estimate");
-    assert_eq!(case(&v, "est_small")["rss"]["est_mib"], 3);
+    assert_eq!(case(&v, "est_small")["rss"]["est_mib"], 1);
     // the status is never changed by a memory remark
     assert_eq!(case(&v, "est_small")["status"], "pass");
     let text = std::fs::read_to_string(&md).unwrap();
@@ -1587,6 +1587,7 @@ fn wait_for_file(path: &Path, secs: u64) -> String {
 }
 
 /// A process that has ended (or is only a zombie waiting to be reaped).
+#[cfg(target_os = "linux")]
 fn process_gone(pid: i32) -> bool {
     match std::fs::read_to_string(format!("/proc/{pid}/stat")) {
         Err(_) => true,
@@ -1595,6 +1596,13 @@ fn process_gone(pid: i32) -> bool {
             .next()
             .is_some_and(|rest| rest.trim_start().starts_with('Z')),
     }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn process_gone(pid: i32) -> bool {
+    // SAFETY: `kill(pid, 0)` only checks process existence without sending a signal.
+    let rc = unsafe { libc::kill(pid, 0) };
+    rc != 0 && std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH)
 }
 
 fn wait_until(secs: u64, mut f: impl FnMut() -> bool) -> bool {
@@ -2031,6 +2039,7 @@ fn sigterm_kills_the_children_removes_the_scratch_directory_and_exits_143() {
 }
 
 /// A SIGKILL cannot be handled: the children that are not timed repetitions die with their parent (PDEATHSIG).
+#[cfg(target_os = "linux")]
 #[test]
 fn a_killed_harness_does_not_leave_its_children_running() {
     let (mut child, ng_pid, scratches, _dir) = start_blocked_harness("sigkill");

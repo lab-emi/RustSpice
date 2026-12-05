@@ -171,8 +171,8 @@ impl BatchPlan {
                 soa.mos_names[i], soa.mos_level[i]
             ));
         }
-        if !ext.poly.is_empty() {
-            return Err("polynomial controlled sources are not supported".into());
+        if ext.has_unsupported_for_batch() {
+            return Err("extended devices (BJT/JFET/MESFET/B/S/W/T/O/POLY) are not supported by the batch kernel".into());
         }
         // a full junction is evaluated as a plain one when it differs from it only by its charge (none at DC)
         if let Some(j) = ext

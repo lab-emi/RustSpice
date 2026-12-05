@@ -10,13 +10,16 @@
 //! - [`batch_dc`]: batched DC operating points on the batch kernel (rayon `cpu_ref` or CUDA), with the CPU solver
 //!   for the corners it leaves.
 
+pub mod ac;
 pub mod adjoint;
 pub mod batch_dc;
+pub(crate) mod klu;
 pub mod linear;
 pub mod nonlinear;
 pub mod simulator;
 pub mod transient;
 
+pub use ac::{AcResult, NoiseResult};
 pub use adjoint::{AdjointGradientResult, AdjointSensitivityEngine, ParameterGradSpec};
 pub use batch_dc::{BatchDcEngine, BatchDcRun};
 pub use linear::{AdaptiveSparseSolver, LinearSolverKind};

@@ -2882,6 +2882,7 @@ fn dc_plot_from_table(axis: &[f64], labels: &[String], rows: &[Vec<f64>]) -> Plo
         vars,
         npoints: rows.len(),
         cols,
+        cols_imag: Vec::new(),
     }
 }
 
@@ -4896,15 +4897,33 @@ pub fn run_series(ctx: &Ctx, stages: usize) -> (Vec<CaseResult>, SeriesResult) {
 // ---------------------------------------------------------------------------------------------------------
 
 pub(crate) fn cpu_model() -> String {
-    fs::read_to_string("/proc/cpuinfo")
-        .ok()
-        .and_then(|s| {
-            s.lines()
-                .find(|l| l.starts_with("model name"))
-                .and_then(|l| l.split_once(':'))
-                .map(|(_, v)| v.trim().to_string())
-        })
-        .unwrap_or_else(|| "unknown cpu".to_string())
+    #[cfg(target_os = "linux")]
+    {
+        fs::read_to_string("/proc/cpuinfo")
+            .ok()
+            .and_then(|s| {
+                s.lines()
+                    .find(|l| l.starts_with("model name"))
+                    .and_then(|l| l.split_once(':'))
+                    .map(|(_, v)| v.trim().to_string())
+            })
+            .unwrap_or_else(|| "unknown cpu".to_string())
+    }
+    #[cfg(target_os = "macos")]
+    {
+        Command::new("sysctl")
+            .args(["-n", "machdep.cpu.brand_string"])
+            .output()
+            .ok()
+            .filter(|o| o.status.success())
+            .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "unknown cpu".to_string())
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    {
+        "unknown cpu".to_string()
+    }
 }
 
 /// Output of `git -C <dir> <args>` (stdout, trimmed) when git succeeds.
@@ -4955,9 +4974,16 @@ pub fn count_processors(cpuinfo: &str) -> Option<usize> {
 }
 
 fn hardware_threads() -> Option<usize> {
-    fs::read_to_string("/proc/cpuinfo")
-        .ok()
-        .and_then(|s| count_processors(&s))
+    #[cfg(target_os = "linux")]
+    {
+        fs::read_to_string("/proc/cpuinfo")
+            .ok()
+            .and_then(|s| count_processors(&s))
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        std::thread::available_parallelism().ok().map(usize::from)
+    }
 }
 
 /// `32 hardware threads, 16 available to this run (affinity / cgroup limited)`.
@@ -4971,11 +4997,22 @@ pub fn threads_label(hardware: Option<usize>, available: usize) -> String {
     }
 }
 
-/// Peak resident set (`VmHWM`) of this process in KiB.
+/// Peak resident set of this process in KiB (`VmHWM` on Linux, `ri_lifetime_max_phys_footprint` on macOS).
+#[cfg(target_os = "linux")]
 fn peak_rss_kib() -> Option<u64> {
     let s = fs::read_to_string("/proc/self/status").ok()?;
     let line = s.lines().find(|l| l.starts_with("VmHWM:"))?;
     line.split_whitespace().nth(1)?.parse().ok()
+}
+
+#[cfg(target_os = "macos")]
+fn peak_rss_kib() -> Option<u64> {
+    rustsim::read_vm_status(std::process::id()).and_then(|v| v.hwm_kib.or(v.rss_kib))
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+fn peak_rss_kib() -> Option<u64> {
+    None
 }
 
 fn write_out(path: &Path, text: &str) -> bool {
@@ -5828,6 +5865,7 @@ mod tests {
                 .collect(),
             npoints: cols[0].len(),
             cols,
+            cols_imag: Vec::new(),
         }
     }
 

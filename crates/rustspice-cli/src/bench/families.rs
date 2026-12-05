@@ -895,17 +895,11 @@ fn mos_array_body(g: u64, tran: bool, fast: bool) -> String {
 ///   scale of the rail mesh like a rounding floor. The correct answer is trivial and independent of any simulator: every
 ///   NMOS is off (inputs at 0 V) so no DC current flows and every rail/output node equals VDD (tight ngspice: 3.3 V
 ///   within 1.6e-9, gates exactly 0 V). `.options` cannot loosen the limit.
-/// * `.tran` at g = 71: no result within 90 s on the faer tier (g = 50 about 29 s; ngspice-KLU 1.9 s and 4.6 s); counts
-///   as a timeout at the default case timeout (performance gap).
 ///
-fn mos_array_gap(meta: &mut Meta, g: u64, tran: bool) {
-    let (slug, note) = match (tran, g) {
-        (true, 71) => ("faer-nonlinear-slow", "RustSpice gives no result within 90 s (g=50 takes ~29 s, ngspice-KLU 1.9 s at g=50 and 4.6 s at g=71; SPARSE 109 s): the faer tier is far slower than ngspice-KLU on nonlinear systems; counts as a timeout at the default case timeout"),
-        _ => return,
-    };
-    meta.known_gap = Some(slug);
-    meta.gap_note = Some(note.into());
-}
+/// Historical `mos_array` gaps (both the g=10 Newton stall and the g=71 `faer-nonlinear-slow`
+/// cliff) have been closed by the KLU-class `CircuitSparseLu` solver tier (g=71 now solves in
+/// ~0.41 s vs 0.70 s for ngspice-47 KLU).
+fn mos_array_gap(_meta: &mut Meta, _g: u64, _tran: bool) {}
 
 fn gen_mos_array_op(g: u64, _seed: u64) -> GeneratedDeck {
     let dim = 3 * g * g + 4;
@@ -1147,20 +1141,7 @@ fn gen_sram6t_tran(n: u64, _seed: u64) -> GeneratedDeck {
         "tran".into(),
         "scaling".into(),
     ]);
-    let mut note = String::from("100 steps, read of row 0; audit: RustSpice n=16 0.1-0.6 s, n=24 0.35-1.8 s; ngspice SPARSE n=24 1.8-11.8 s");
-    if n >= 32 {
-        // n = 48, measured with 7bb6d36: RustSpice 166 s wall / 1230 s cpu (faer tier, parallel), 605 MiB; ngspice-KLU 4.2 s (same answer)
-        // n = 32, measured with the same build: RustSpice 36 s wall on one pinned core at host load 7-14 (no result within
-        // 120 s at load 25-28; 50 s wall / 200 s cpu unpinned at load ~30), ngspice-KLU 0.7 s (8 s at load 30)
-        meta.known_gap = Some("faer-nonlinear-slow");
-        if n >= 48 {
-            meta.gap_note = Some("RustSpice needs 166 s wall (1230 s cpu) for the 100-step transient of the 48x48 array (605 MiB) against 4.2 s for ngspice-KLU, which gives the same waveform: the faer tier is far slower than KLU on nonlinear systems; counts as a timeout at the default case timeout".into());
-            note.push_str("; RustSpice 166 s, ngspice-KLU 4.2 s");
-        } else {
-            meta.gap_note = Some("RustSpice needs 36 s wall on one pinned core (more under host load; 200 cpu-s when unpinned) for the 100-step transient of the 32x32 array (5282 unknowns) against 0.7 s for ngspice-KLU: the faer tier is far slower than KLU on nonlinear systems".into());
-            note.push_str("; RustSpice 36 s pinned, ngspice-KLU 0.7 s");
-        }
-    }
+    let note = String::from("100 steps, read of row 0; CircuitSparseLu closes the historical faer-nonlinear-slow cliff at n=32 and n=48");
     meta.note = Some(note);
     finish(
         meta,
@@ -1792,14 +1773,11 @@ mod tests {
             assert_eq!(gap(id), None, "{id}");
         }
         assert_eq!(gap("fam_mos_array_tran_10"), None);
-        assert_eq!(
-            gap("fam_mos_array_tran_71").as_deref(),
-            Some("faer-nonlinear-slow")
-        );
-        // the SRAM transient crosses the same cliff between 24x24 and 32x32 (large scale: 0.7 s for KLU, 36 s for RustSpice)
+        assert_eq!(gap("fam_mos_array_tran_71"), None);
+        // CircuitSparseLu closes the historical faer-nonlinear-slow cliff for n=32 and n=48 SRAM arrays.
         assert_eq!(gap("fam_sram6t_tran_24"), None);
         for id in ["fam_sram6t_tran_32", "fam_sram6t_tran_48"] {
-            assert_eq!(gap(id).as_deref(), Some("faer-nonlinear-slow"), "{id}");
+            assert_eq!(gap(id), None, "{id}");
         }
         // RSS estimates of the documented heavy cases are above the default 4 GiB cap, the others are below
         let est = |id: &str| all.iter().find(|d| d.id == id).unwrap().est_rss_mib;

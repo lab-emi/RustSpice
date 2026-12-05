@@ -367,9 +367,9 @@ pub(crate) fn audit_ignored_dot_card(
     let card = toks[0];
     match cmd {
         "end" => {}
-        "ac" | "tf" | "noise" | "sens" | "pz" | "disto" => sink.fatal(
+        "tf" | "sens" | "pz" | "disto" => sink.fatal(
             line,
-            format!("`{card}` analysis is not supported (only .op, .dc and .tran are): refusing the deck rather than running a different analysis"),
+            format!("`{card}` analysis is not supported (supported: .op, .dc, .tran, .ac, .noise): refusing the deck rather than running a different analysis"),
         ),
         "step" => sink.fatal(
             line,
@@ -399,7 +399,7 @@ pub(crate) fn audit_ignored_dot_card(
         ),
         "if" | "elseif" | "else" | "endif" => sink.fatal(
             line,
-            format!("`{card}`: conditional blocks are not supported (refusing rather than instantiating every branch)"),
+            format!("`{card}`: unmatched conditional directive outside an `.if` block"),
         ),
         "func" | "csparam" => sink.warn(
             line,
@@ -594,10 +594,54 @@ pub(crate) fn audit_model_params(
         ],
         "R" => &["rsh", "narrow", "short", "defw"],
         "C" => &["cj", "cjsw", "narrow", "short", "defw"],
+        "NPN" | "PNP" => &[
+            "is", "bf", "br", "nf", "nr", "vaf", "va", "var", "ikf", "ik", "ikr", "ise", "ne",
+            "isc", "nc", "rb", "rc", "re", "cje", "vje", "mje", "cjc", "vjc", "mjc", "fc", "tf",
+            "tr", "eg", "xti", "tnom", "level",
+        ],
+        "NJF" | "PJF" => &[
+            "vto", "vt0", "beta", "lambda", "rd", "rs", "is", "cgs", "cgd", "pb", "fc", "tnom",
+            "level",
+        ],
+        "NMF" | "PMF" => &[
+            "vto", "vt0", "beta", "b", "alpha", "lambda", "rd", "rs", "is", "cgs", "cgd", "pb",
+            "fc", "tnom", "level",
+        ],
+        "SW" => &["vt", "vh", "ron", "roff"],
+        "CSW" => &["it", "ih", "ron", "roff"],
+        "LTRA" => &[
+            "r",
+            "l",
+            "c",
+            "g",
+            "len",
+            "rel",
+            "abs",
+            "truncnr",
+            "truncdontcut",
+            "compactrel",
+            "compactabs",
+            "lininterp",
+            "quadinterp",
+            "mixedinterp",
+            "nosteplimit",
+            "steplimit",
+        ],
         _ => &[
             "level", "vto", "vt0", "kp", "gamma", "phi", "lambda", "cgso", "cgdo", "cgbo", "w",
-            "l", "tnom", "tox", "uo", "u0", "nsub", "nss", "tpg", "ld", "rd", "rs", "rsh", "is",
-            "js", "cbd", "cbs", "cj", "cjsw", "mj", "mjsw", "pb", "fc",
+            "l", "tnom", "tox", "uo", "u0", "nsub", "nss", "tpg", "ld", "wd", "rd", "rs", "rsh",
+            "is", "js", "cbd", "cbs", "cj", "cjsw", "mj", "mjsw", "pb", "pbsw", "fc",
+            // LEVEL=2 & LEVEL=3
+            "ucrit", "uexp", "utra", "vmax", "neff", "xj", "delta", "nfs", "theta", "eta", "kappa",
+            // LEVEL=4 (BSIM1)
+            "vfb", "lvfb", "wvfb", "lphi", "wphi", "k1", "lk1", "wk1", "k2", "lk2", "wk2", "leta",
+            "weta", "x2e", "lx2e", "wx2e", "x3e", "lx3e", "wx3e", "muz", "mus", "lmus", "wmus",
+            "x2m", "lx2m", "wx2m", "x2mz", "lx2mz", "wx2mz", "x2ms", "lx2ms", "wx2ms", "x3ms",
+            "lx3ms", "wx3ms", "lu0", "wu0", "x2u0", "lx2u0", "wx2u0", "u1", "lu1", "wu1", "x2u1",
+            "lx2u1", "wx2u1", "x3u1", "lx3u1", "wx3u1", "dl", "dw", "vdd", "temp", "n0", "ln0",
+            "wn0", "nb", "lnb", "wnb", "nd", "lnd", "wnd", "xpart", "wdf", "dell",
+            // LEVEL=6 (Sakurai-Newton MOS6)
+            "kv", "nv", "kc", "nc", "nvth", "ps", "gamma1", "sigma", "lambda0", "lambda1",
         ],
     };
     let is_mos = mtype == "NMOS" || mtype == "PMOS";
@@ -648,11 +692,14 @@ pub(crate) fn audit_model_params(
             );
         }
         if k == "level" && is_mos {
-            if p.val.unwrap_or(1.0) >= 2.0 {
+            let lvl = p.val.unwrap_or(1.0);
+            let supported =
+                matches!(lvl as u32, 1 | 2 | 3 | 4 | 6) && (lvl - lvl.round()).abs() < 1e-9;
+            if !supported {
                 sink.fatal(
                     line,
                     format!(
-                        "model `{model}`: MOSFET LEVEL={} is not implemented (only LEVEL=1 is)",
+                        "model `{model}`: MOSFET LEVEL={} is not built-in (built-in levels: 1, 2, 3, 4, 6; load BSIM4/PSP103 via OpenVAF OSDI)",
                         p.raw
                     ),
                 );
@@ -694,6 +741,9 @@ pub(crate) enum Elem {
     G,
     D,
     M,
+    Q,
+    J,
+    Z,
     /// Controlled sources `E`, `F`, `H` and the coupling `K`: no instance parameters.
     Controlled,
 }
@@ -709,6 +759,7 @@ impl Elem {
             Elem::M => &[
                 "w", "l", "m", "temp", "dtemp", "ad", "as", "pd", "ps", "nrd", "nrs",
             ],
+            Elem::Q | Elem::J | Elem::Z => &["area", "m", "temp", "dtemp"],
             Elem::Controlled => &[],
         }
     }
@@ -723,6 +774,7 @@ impl Elem {
                 "off", "pj", "sens", "thermal", "lm", "lp", "wm", "wp", "xm", "xp",
             ],
             Elem::M => &["off", "geo", "delvto", "sens", "dtemp_off"],
+            Elem::Q | Elem::J | Elem::Z => &["off", "ic", "areab", "areac"],
             Elem::Controlled => &[],
         }
     }
@@ -805,9 +857,14 @@ pub(crate) fn audit_element_tail(
             }
         } else {
             positional += 1;
-            if kind == Elem::D && positional == 1 && num_value(tok, params).is_some() {
+            if matches!(kind, Elem::D | Elem::Q | Elem::J | Elem::Z)
+                && positional == 1
+                && num_value(tok, params).is_some()
+            {
                 // positional area: honoured by the reader
-            } else if matches!(kind, Elem::D | Elem::M) && tok.eq_ignore_ascii_case("off") {
+            } else if matches!(kind, Elem::D | Elem::M | Elem::Q | Elem::J | Elem::Z)
+                && tok.eq_ignore_ascii_case("off")
+            {
                 sink.warn(
                     line,
                     code::IGNORED_INSTANCE_PARAM,
@@ -879,7 +936,7 @@ mod tests {
             ("R3 out 0 1k m=-1\n.op", "malformed-input"),
             ("R3 out 0 1k tce=0.1\n.op", "ignored-temperature"),
             ("R3 out 0 1x\n.op", "misparse"),
-            (".model QX NPN(BF=100)\n.op", "ignored-directive"),
+            (".model QX VDMOS(VTO=1)\n.op", "ignored-directive"),
             (
                 ".model DM D(KF=1e-12 AF=1)\nD9 out 0 DM\n.op",
                 "ignored-model-param",
@@ -907,7 +964,7 @@ mod tests {
                 "rustspice_no_such_models.lib",
             ),
             (".frob 1 2\n.op", "unknown card"),
-            (".ac dec 10 1 1k", ".ac"),
+            (".pz out 0 in 0 vol pz", ".pz"),
             (".step param k 1 2 1\n.op", ".step"),
             (".ic V(out) = 1 junk\n.tran 1n 1u", ".ic"),
             ("R3 out 0 1k\nR3 out 0 1k\n.op", "more than once"),
@@ -921,8 +978,8 @@ mod tests {
             (".model DX D(IS=oops)\nD9 out 0 DX\n.op", "IS"),
             (".model DX NMOS(VTO=1)\nD9 out 0 DX\n.op", "declared as"),
             (
-                ".model MX NMOS(LEVEL=3 VTO=1)\nM1 out in 0 0 MX W=1u L=1u\n.op",
-                "LEVEL=3",
+                ".model MX NMOS(LEVEL=14 VTO=1)\nM1 out in 0 0 MX W=1u L=1u\n.op",
+                "LEVEL=14",
             ),
             (
                 "M1 out in 0 MX W=1u L=1u\n.model MX NMOS(VTO=1)\n.op",

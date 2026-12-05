@@ -4,8 +4,6 @@ Voltage-controlled switch S (closed, ron=1, roff=1meg)
 * bench.title: Voltage-controlled switch S (closed, ron=1, roff=1meg)
 * bench.probes: v(out)
 * bench.expect: match
-* bench.known_gap: unsupported-device-loud
-* bench.gap.note: the S card is refused at parse time (`Unsupported device card S1`, exit 1, no panic) where ngspice computes v(out) = 4.995 V; the SW .model card is accepted silently
 * bench.tags: switch, op, unsupported
 * bench.note: Hand value: control 1 V > vt 0.5 V so the switch is closed (ron = 1), v(out) = 5*1k/(1k+1) = 4.99500 V; ngspice-47 returns 4.9950049950. Loud refusal of a supported feature is expect=match + unsupported-device-loud (SUITE_SPEC 13.1).
 V1 in 0 5

@@ -264,6 +264,10 @@ pub fn detect_kinds(deck: &str) -> Vec<PlotKind> {
             Some(PlotKind::Dc)
         } else if card(".tran") {
             Some(PlotKind::Tran)
+        } else if card(".ac") {
+            Some(PlotKind::Ac)
+        } else if card(".noise") {
+            Some(PlotKind::Noise)
         } else {
             None
         };
@@ -584,7 +588,7 @@ fn pair_distance(kind: PlotKind, a: &Plot, b: &Plot) -> f64 {
             _ => FAR,
         },
         // first and last sweep value
-        PlotKind::Dc => {
+        PlotKind::Dc | PlotKind::Ac | PlotKind::Noise => {
             let fl = |p: &Plot| {
                 p.cols
                     .first()
@@ -791,6 +795,8 @@ pub fn compare_budgeted(
             let mut part = match kind {
                 PlotKind::Op => compare_op(input, rs, rf, ng, &mut oracle_acc),
                 PlotKind::Dc => compare_dc(input, rs, rf, ng, &mut oracle_acc),
+                PlotKind::Ac => compare_ac(input, rs, rf, ng),
+                PlotKind::Noise => compare_noise(input, rs, rf, ng),
                 PlotKind::Tran => {
                     // the card of this plot: card order is RustSpice's plot order; otherwise the card whose stop time
                     // is nearest to the end of the reference plot
@@ -1212,6 +1218,230 @@ fn dc_aligned_prefix_evidence(
         ));
         part.probes.push(p);
     }
+}
+
+fn compare_ac(input: &CompareInput, rs: &Plot, rf: &Plot, ng: Option<&Plot>) -> Part {
+    let m = input.meta;
+    let mut part = Part::default();
+    let (Some(ax_rs), Some(ax_rf)) = (rs.cols.first(), rf.cols.first()) else {
+        part.structural_fail = true;
+        part.failures
+            .push("ac: plot has no frequency axis".to_string());
+        return part;
+    };
+    let aligned = |a: &f64, b: &f64| (a - b).abs() <= 1e-6 * a.abs().max(b.abs()).max(1e-30);
+    if ax_rs.len() != ax_rf.len() {
+        part.structural_fail = true;
+        part.failures.push(format!(
+            "ac: point-count mismatch (rustspice {} vs reference {})",
+            ax_rs.len(),
+            ax_rf.len()
+        ));
+        return part;
+    }
+    for (k, (a, b)) in ax_rs.iter().zip(ax_rf.iter()).enumerate() {
+        if !aligned(a, b) {
+            part.structural_fail = true;
+            part.failures.push(format!(
+                "ac: frequency grids differ at point {k} ({a:e} vs {b:e})"
+            ));
+            return part;
+        }
+    }
+    let ng_axis_ok = ng
+        .and_then(|n| n.cols.first())
+        .is_some_and(|ax| ax.len() == ax_rf.len());
+    let probes = select_probes(m, rs, rf, true);
+    for name in probes {
+        if missing_probe(PlotKind::Ac, &name, rs, rf, &mut part) {
+            continue;
+        }
+        let (a_re, r_re) = (rs.col(&name).unwrap(), rf.col(&name).unwrap());
+        let a_im = rs.col_imag(&name);
+        let r_im = rf.col_imag(&name);
+        let mut p = ProbeResult {
+            name: name.clone(),
+            analysis: "ac".to_string(),
+            ..Default::default()
+        };
+        let mut worst = 0.0_f64;
+        let mut worst_at = None;
+        let mut worst_rel = 0.0_f64;
+        let mut worst_ratio = 0.0_f64;
+        let mut nonfinite = false;
+        let mut rmax = 0.0_f64;
+        for k in 0..r_re.len() {
+            let rr = r_re[k];
+            let ri = r_im.and_then(|c| c.get(k).copied()).unwrap_or(0.0);
+            let ar = a_re[k];
+            let ai = a_im.and_then(|c| c.get(k).copied()).unwrap_or(0.0);
+            if !ar.is_finite() || !ai.is_finite() {
+                nonfinite = true;
+                continue;
+            }
+            if !rr.is_finite() || !ri.is_finite() {
+                continue;
+            }
+            let d = (ar - rr).hypot(ai - ri);
+            let rmag = rr.hypot(ri);
+            rmax = rmax.max(rmag);
+            if d >= worst {
+                worst = d;
+                worst_at = Some(ax_rf[k]);
+            }
+            worst_rel = worst_rel.max(d / rmag.max(m.floor));
+            worst_ratio = worst_ratio.max(d / (m.tol_abs + m.tol_rel * rmag));
+        }
+        p.abs_err = Some(worst);
+        p.rs_err = Some(worst);
+        p.rel_err = Some(worst_rel);
+        p.worst_at = worst_at;
+        p.tol_ratio = Some(worst_ratio);
+        if nonfinite {
+            p.pass = Some(false);
+            p.note = Some("rustspice AC output contains non-finite values".to_string());
+            part.failures.push(format!(
+                "{name}: rustspice AC output contains non-finite values"
+            ));
+        } else if rmax < m.floor && worst < m.tol_abs {
+            p.vacuous = true;
+            p.pass = None;
+        } else {
+            let ok = worst_ratio <= 1.0;
+            p.pass = Some(ok);
+            if !ok {
+                part.failures.push(format!(
+                    "ac {name}: max |z_rs - z_ref| = {worst:.3e} at f={:.3e} Hz (tol_ratio={worst_ratio:.2})",
+                    worst_at.unwrap_or(0.0)
+                ));
+            }
+        }
+        if ng_axis_ok {
+            if let Some(n_plot) = ng {
+                if let Some(n_re) = n_plot.col(&name) {
+                    let n_im = n_plot.col_imag(&name);
+                    let mut ng_worst = 0.0_f64;
+                    for k in 0..r_re.len() {
+                        let rr = r_re[k];
+                        let ri = r_im.and_then(|c| c.get(k).copied()).unwrap_or(0.0);
+                        let nr = n_re[k];
+                        let ni = n_im.and_then(|c| c.get(k).copied()).unwrap_or(0.0);
+                        ng_worst = ng_worst.max((nr - rr).hypot(ni - ri));
+                    }
+                    p.ng_err = Some(ng_worst);
+                }
+            }
+        }
+        part.probes.push(p);
+    }
+    part
+}
+
+fn compare_noise(input: &CompareInput, rs: &Plot, rf: &Plot, ng: Option<&Plot>) -> Part {
+    let m = input.meta;
+    let mut part = Part::default();
+    let (Some(ax_rs), Some(ax_rf)) = (rs.cols.first(), rf.cols.first()) else {
+        part.structural_fail = true;
+        part.failures
+            .push("noise: plot has no frequency axis".to_string());
+        return part;
+    };
+    let aligned = |a: &f64, b: &f64| (a - b).abs() <= 1e-6 * a.abs().max(b.abs()).max(1e-30);
+    if ax_rs.len() != ax_rf.len() {
+        part.structural_fail = true;
+        part.failures.push(format!(
+            "noise: point-count mismatch (rustspice {} vs reference {})",
+            ax_rs.len(),
+            ax_rf.len()
+        ));
+        return part;
+    }
+    for (k, (a, b)) in ax_rs.iter().zip(ax_rf.iter()).enumerate() {
+        if !aligned(a, b) {
+            part.structural_fail = true;
+            part.failures.push(format!(
+                "noise: frequency grids differ at point {k} ({a:e} vs {b:e})"
+            ));
+            return part;
+        }
+    }
+    // Spectral noise densities are typically ~1e-12..1e-7 V/sqrt(Hz), far below DC voltage abs_tol (1e-6).
+    // Use a sharp noise-density floor (1e-18) and relative tolerance (1e-3) so noise comparisons are never vacuous.
+    let noise_abs = 1e-18_f64;
+    let noise_rel = m.tol_rel.max(1e-3);
+    let ng_axis_ok = ng
+        .and_then(|n| n.cols.first())
+        .is_some_and(|ax| ax.len() == ax_rf.len());
+    let probes = select_probes(m, rs, rf, true);
+    for name in probes {
+        if missing_probe(PlotKind::Noise, &name, rs, rf, &mut part) {
+            continue;
+        }
+        let (a, r) = (rs.col(&name).unwrap(), rf.col(&name).unwrap());
+        let mut p = ProbeResult {
+            name: name.clone(),
+            analysis: "noise".to_string(),
+            ..Default::default()
+        };
+        let mut worst = 0.0_f64;
+        let mut worst_at = None;
+        let mut worst_rel = 0.0_f64;
+        let mut worst_ratio = 0.0_f64;
+        let mut nonfinite = false;
+        let mut rmax = 0.0_f64;
+        for k in 0..r.len() {
+            if !a[k].is_finite() {
+                nonfinite = true;
+                continue;
+            }
+            if !r[k].is_finite() {
+                continue;
+            }
+            let d = (a[k] - r[k]).abs();
+            rmax = rmax.max(r[k].abs());
+            if d >= worst {
+                worst = d;
+                worst_at = Some(ax_rf[k]);
+            }
+            worst_rel = worst_rel.max(d / r[k].abs().max(noise_abs));
+            worst_ratio = worst_ratio.max(d / (noise_abs + noise_rel * r[k].abs()));
+        }
+        p.abs_err = Some(worst);
+        p.rs_err = Some(worst);
+        p.rel_err = Some(worst_rel);
+        p.worst_at = worst_at;
+        p.tol_ratio = Some(worst_ratio);
+        if nonfinite {
+            p.pass = Some(false);
+            part.failures.push(format!(
+                "{name}: rustspice noise output contains non-finite values"
+            ));
+        } else if rmax < noise_abs && worst < noise_abs {
+            p.vacuous = true;
+            p.pass = None;
+        } else {
+            let ok = worst_ratio <= 1.0;
+            p.pass = Some(ok);
+            if !ok {
+                part.failures.push(format!(
+                    "noise {name}: max |rs - ref| = {worst:.3e} at f={:.3e} Hz (rel={worst_rel:.3e}, tol_ratio={worst_ratio:.2})",
+                    worst_at.unwrap_or(0.0)
+                ));
+            }
+        }
+        if ng_axis_ok {
+            if let Some(n_col) = ng.and_then(|n| n.col(&name)) {
+                let ng_worst = r
+                    .iter()
+                    .zip(n_col)
+                    .map(|(x, y)| (x - y).abs())
+                    .fold(0.0_f64, f64::max);
+                p.ng_err = Some(ng_worst);
+            }
+        }
+        part.probes.push(p);
+    }
+    part
 }
 
 fn compare_dc(
@@ -2150,6 +2380,7 @@ mod tests {
                 .collect(),
             npoints: vars[0].1.len(),
             cols: vars.iter().map(|(_, c)| c.clone()).collect(),
+            cols_imag: Vec::new(),
         }
     }
 

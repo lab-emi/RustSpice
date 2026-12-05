@@ -10,6 +10,9 @@
 
 use serde::{Deserialize, Serialize};
 
+use crate::devices_ext::{
+    BehaviorSource, BjtDevice, FetDevice, LosslessTline, LossyTline, SwitchDevice,
+};
 use crate::error::{SimError, SimResult};
 use crate::soa::DeviceSoaBuffer;
 
@@ -67,7 +70,7 @@ pub struct ChargeState {
 }
 
 impl ChargeState {
-    fn start(&mut self, q: f64) {
+    pub(crate) fn start(&mut self, q: f64) {
         *self = Self {
             q_prev: q,
             q_prev2: q,
@@ -76,14 +79,14 @@ impl ChargeState {
         };
     }
 
-    fn set_hist(&mut self, a1: f64, a2: f64, uses_rate: bool) {
+    pub(crate) fn set_hist(&mut self, a1: f64, a2: f64, uses_rate: bool) {
         self.hist = a1 * self.q_prev + a2 * self.q_prev2;
         if uses_rate {
             self.hist -= self.i_prev;
         }
     }
 
-    fn commit(&mut self, q: f64, a0: f64) {
+    pub(crate) fn commit(&mut self, q: f64, a0: f64) {
         self.i_prev = a0 * q + self.hist;
         self.q_prev3 = self.q_prev2;
         self.q_prev2 = self.q_prev;
@@ -303,7 +306,7 @@ impl Junction {
     }
 
     #[inline]
-    fn voltage(&self, x: &[f64]) -> f64 {
+    pub fn voltage(&self, x: &[f64]) -> f64 {
         DeviceSoaBuffer::node_voltage(x, self.anode)
             - DeviceSoaBuffer::node_voltage(x, self.cathode)
     }
@@ -544,6 +547,21 @@ pub struct ExtDevices {
     pub junctions: Vec<Junction>,
     pub bulk: BulkJunctions,
     pub meyer: Vec<MeyerCaps>,
+    #[serde(default)]
+    pub bjts: Vec<BjtDevice>,
+    #[serde(default)]
+    pub fets: Vec<FetDevice>,
+    #[serde(default)]
+    pub switches: Vec<SwitchDevice>,
+    #[serde(default)]
+    pub behaviors: Vec<BehaviorSource>,
+    #[serde(default)]
+    pub tlines: Vec<LosslessTline>,
+    #[serde(default)]
+    pub ltra: Vec<LossyTline>,
+    /// Live OpenVAF OSDI v0.3/v0.4 runtime device instances (non-serializable FFI handles).
+    #[serde(skip)]
+    pub osdi: Vec<crate::osdi::OsdiRuntimeDevice>,
 }
 
 impl ExtDevices {
@@ -554,23 +572,116 @@ impl ExtDevices {
             || !self.junctions.is_empty()
             || !self.bulk.is_empty()
             || !self.meyer.is_empty()
+            || !self.bjts.is_empty()
+            || !self.fets.is_empty()
+            || !self.switches.is_empty()
+            || !self.behaviors.is_empty()
+            || !self.osdi.is_empty()
     }
 
-    /// Anode / cathode pairs of every junction (full and plain).
-    pub fn junction_terminals(&self) -> impl Iterator<Item = (usize, usize)> + '_ {
-        self.junctions
+    /// Whether this circuit uses extended devices not supported by the GPU/SIMT batch DC kernel.
+    #[inline]
+    pub fn has_unsupported_for_batch(&self) -> bool {
+        !self.poly.is_empty()
+            || !self.bjts.is_empty()
+            || !self.fets.is_empty()
+            || !self.switches.is_empty()
+            || !self.behaviors.is_empty()
+            || !self.tlines.is_empty()
+            || !self.ltra.is_empty()
+            || !self.osdi.is_empty()
+    }
+
+    /// Whether the circuit contains lossless (`T`) or lossy (`O`) transmission lines.
+    #[inline]
+    pub fn has_tlines(&self) -> bool {
+        !self.tlines.is_empty() || !self.ltra.is_empty()
+    }
+
+    /// Smallest positive propagation delay across all transmission lines (`None` if there are none).
+    pub fn min_tline_delay(&self) -> Option<f64> {
+        let mut best: Option<f64> = None;
+        for t in &self.tlines {
+            if t.td > 0.0 {
+                best = Some(best.map_or(t.td, |b| b.min(t.td)));
+            }
+        }
+        for o in &self.ltra {
+            if o.td > 0.0 {
+                best = Some(best.map_or(o.td, |b| b.min(o.td)));
+            }
+        }
+        best
+    }
+
+    /// All positive transmission-line propagation delays (for delayed breakpoint propagation).
+    pub fn tline_delays(&self) -> Vec<f64> {
+        let mut out: Vec<f64> = self
+            .tlines
             .iter()
-            .map(|j| (j.anode, j.cathode))
-            .chain((0..self.bulk.len()).map(|k| (self.bulk.anode[k], self.bulk.cathode[k])))
+            .map(|t| t.td)
+            .chain(self.ltra.iter().map(|o| o.td))
+            .filter(|&td| td > 0.0)
+            .collect();
+        out.sort_by(|a, b| a.total_cmp(b));
+        out.dedup_by(|a, b| (*a - *b).abs() <= 1e-15 * a.abs().max(1.0));
+        out
+    }
+
+    /// Anode / cathode pairs of every junction and DC-conductive extended device branch.
+    pub fn junction_terminals(&self) -> impl Iterator<Item = (usize, usize)> + '_ {
+        let j = self.junctions.iter().map(|j| (j.anode, j.cathode));
+        let b = (0..self.bulk.len()).map(|k| (self.bulk.anode[k], self.bulk.cathode[k]));
+        let q = self.bjts.iter().flat_map(|q| {
+            [
+                (q.base, q.emitter),
+                (q.base, q.collector),
+                (q.collector, q.emitter),
+            ]
+        });
+        let f = self
+            .fets
+            .iter()
+            .flat_map(|f| [(f.gate, f.source), (f.gate, f.drain), (f.drain, f.source)]);
+        let s = self.switches.iter().map(|s| (s.n_pos, s.n_neg));
+        let tl = self.tlines.iter().flat_map(|t| {
+            [
+                (t.p1_pos, t.p1_neg),
+                (t.p2_pos, t.p2_neg),
+                (t.p1_pos, t.p2_pos),
+            ]
+        });
+        let lt = self.ltra.iter().flat_map(|o| {
+            [
+                (o.p1_pos, o.p1_neg),
+                (o.p2_pos, o.p2_neg),
+                (o.p1_pos, o.p2_pos),
+            ]
+        });
+        let osdi = self.osdi.iter().flat_map(|d| {
+            let first = d.node_mna.first().copied().unwrap_or(0);
+            d.node_mna.iter().skip(1).map(move |&n| (first, n))
+        });
+        j.chain(b)
+            .chain(q)
+            .chain(f)
+            .chain(s)
+            .chain(tl)
+            .chain(lt)
+            .chain(osdi)
     }
 
     /// Whether any device here stores charge (a reactive state for the time step control).
     #[inline]
     pub fn stores_charge(&self) -> bool {
-        !self.meyer.is_empty() || self.junctions.iter().any(Junction::stores_charge)
+        !self.meyer.is_empty()
+            || self.junctions.iter().any(Junction::stores_charge)
+            || self.bjts.iter().any(BjtDevice::stores_charge)
+            || self.fets.iter().any(FetDevice::stores_charge)
+            || self.osdi.iter().any(|d| d.has_react)
     }
 
-    /// Starts every charge history at the solution `x` (no current flows through the charges).
+    /// Starts every charge history and transmission-line history at the solution `x`.
     pub fn start_charges(&mut self, x: &[f64], vt: f64) {
         for j in self.junctions.iter_mut().filter(|j| j.stores_charge()) {
             let (q, _) = j.charge_at(j.voltage(x), vt);
@@ -583,6 +694,27 @@ impl ExtDevices {
                 st.start(0.0);
             }
         }
+        for q in self.bjts.iter_mut().filter(|q| q.stores_charge()) {
+            let (vbe, vbc) = q.raw_voltages(x);
+            let ((qbe, _), (qbc, _)) = q.charges_at(vbe, vbc, vt);
+            q.q_be.start(qbe);
+            q.q_bc.start(qbc);
+        }
+        for f in self.fets.iter_mut().filter(|f| f.stores_charge()) {
+            let (vgs, vgd) = f.raw_voltages(x);
+            let ((qgs, _), (qgd, _)) = f.charges_at(vgs, vgd);
+            f.q_gs.start(qgs);
+            f.q_gd.start(qgd);
+        }
+        for tl in &mut self.tlines {
+            tl.start(x);
+        }
+        for lt in &mut self.ltra {
+            lt.start(x);
+        }
+        for d in &mut self.osdi {
+            d.start_charges(x);
+        }
     }
 
     /// Sets the history term of every charge for the companion coefficients `a1`, `a2` of the next step.
@@ -594,6 +726,37 @@ impl ExtDevices {
             for st in &mut mc.charge {
                 st.set_hist(a1, a2, uses_rate);
             }
+        }
+        for q in &mut self.bjts {
+            q.q_be.set_hist(a1, a2, uses_rate);
+            q.q_bc.set_hist(a1, a2, uses_rate);
+        }
+        for f in &mut self.fets {
+            f.q_gs.set_hist(a1, a2, uses_rate);
+            f.q_gd.set_hist(a1, a2, uses_rate);
+        }
+        for d in &mut self.osdi {
+            d.set_charge_history(a1, a2, uses_rate);
+        }
+    }
+
+    /// Commits transmission-line traveling-wave history at accepted time `t` and solution `x`.
+    pub fn commit_tlines(&mut self, t: f64, x: &[f64]) {
+        for tl in &mut self.tlines {
+            tl.commit(t, x);
+        }
+        for lt in &mut self.ltra {
+            lt.commit(t, x);
+        }
+    }
+
+    /// Updates transmission-line matrix/RHS entries for time `t` (used by the linear transient fast path).
+    pub fn evaluate_tlines(&self, transient: bool, t: f64, cond: &mut [f64], rhs: &mut [f64]) {
+        for tl in &self.tlines {
+            tl.evaluate(transient, t, cond, rhs);
+        }
+        for lt in &self.ltra {
+            lt.evaluate(transient, t, cond, rhs);
         }
     }
 
@@ -625,6 +788,21 @@ impl ExtDevices {
             mc.v_prev = mc.voltages(x);
             mc.c_prev = c;
         }
+        for q in self.bjts.iter_mut().filter(|q| q.stores_charge()) {
+            let (vbe, vbc) = q.raw_voltages(x);
+            let ((qbe, _), (qbc, _)) = q.charges_at(vbe, vbc, vt);
+            q.q_be.commit(qbe, a0);
+            q.q_bc.commit(qbc, a0);
+        }
+        for f in self.fets.iter_mut().filter(|f| f.stores_charge()) {
+            let (vgs, vgd) = f.raw_voltages(x);
+            let ((qgs, _), (qgd, _)) = f.charges_at(vgs, vgd);
+            f.q_gs.commit(qgs, a0);
+            f.q_gd.commit(qgd, a0);
+        }
+        for d in &mut self.osdi {
+            d.commit_charges(x, a0);
+        }
     }
 
     /// Calls `f(q, q_n, q_(n-1), q_(n-2), c)` for every charge at the solution `x` (`c`: its capacitance).
@@ -640,6 +818,33 @@ impl ExtDevices {
                 f(q[k], s.q_prev, s.q_prev2, s.q_prev3, c_avg[k]);
             }
         }
+        for q in self.bjts.iter().filter(|q| q.stores_charge()) {
+            let (vbe, vbc) = q.raw_voltages(x);
+            let ((qbe, cbe), (qbc, cbc)) = q.charges_at(vbe, vbc, vt);
+            f(qbe, q.q_be.q_prev, q.q_be.q_prev2, q.q_be.q_prev3, cbe);
+            f(qbc, q.q_bc.q_prev, q.q_bc.q_prev2, q.q_bc.q_prev3, cbc);
+        }
+        for fet in self.fets.iter().filter(|f| f.stores_charge()) {
+            let (vgs, vgd) = fet.raw_voltages(x);
+            let ((qgs, cgs), (qgd, cgd)) = fet.charges_at(vgs, vgd);
+            f(
+                qgs,
+                fet.q_gs.q_prev,
+                fet.q_gs.q_prev2,
+                fet.q_gs.q_prev3,
+                cgs,
+            );
+            f(
+                qgd,
+                fet.q_gd.q_prev,
+                fet.q_gd.q_prev2,
+                fet.q_gd.q_prev3,
+                cgd,
+            );
+        }
+        for d in &self.osdi {
+            d.for_each_charge(&mut f);
+        }
     }
 
     /// Makes the solution `x` the reference point of the junction step limiter.
@@ -649,6 +854,16 @@ impl ExtDevices {
         }
         for k in 0..self.bulk.len() {
             self.bulk.vd[k] = self.bulk.voltage(k, x);
+        }
+        for q in &mut self.bjts {
+            let (vbe, vbc) = q.raw_voltages(x);
+            q.vbe = vbe;
+            q.vbc = vbc;
+        }
+        for f in &mut self.fets {
+            let (vgs, vgd) = f.raw_voltages(x);
+            f.vgs = vgs;
+            f.vgd = vgd;
         }
     }
 
@@ -673,6 +888,24 @@ impl ExtDevices {
                 return fail(vd, b.nvt[k], &b.names[k]);
             }
         }
+        for q in &self.bjts {
+            let (vbe, vbc) = q.raw_voltages(x);
+            if vbe > DIODE_EXP_ARG_MAX * q.nf_vt {
+                return fail(vbe, q.nf_vt, &q.name);
+            }
+            if vbc > DIODE_EXP_ARG_MAX * q.nr_vt {
+                return fail(vbc, q.nr_vt, &q.name);
+            }
+        }
+        for f in &self.fets {
+            let (vgs, vgd) = f.raw_voltages(x);
+            if vgs > DIODE_EXP_ARG_MAX * vt {
+                return fail(vgs, vt, &f.name);
+            }
+            if vgd > DIODE_EXP_ARG_MAX * vt {
+                return fail(vgd, vt, &f.name);
+            }
+        }
         Ok(())
     }
 }
@@ -683,6 +916,7 @@ impl DeviceSoaBuffer {
     pub fn evaluate_ext_devices(&mut self, voltages: &[f64]) -> bool {
         let transient = self.is_transient;
         let a0 = self.transient_g_scale;
+        let t_now = self.transient_time;
         let vt = self.temp_vt;
         let gmin = self.gmin;
         let cond = &mut self.cond_buf;
@@ -752,6 +986,28 @@ impl DeviceSoaBuffer {
                 cond[mc.cond_buf_idx[k] as usize] = g;
                 rhs[mc.rhs_buf_idx[k] as usize] = ieq;
             }
+        }
+
+        for q in &mut ext.bjts {
+            limited |= q.evaluate(voltages, vt, gmin, transient, a0, cond, rhs);
+        }
+        for f in &mut ext.fets {
+            limited |= f.evaluate(voltages, vt, gmin, transient, a0, cond, rhs);
+        }
+        for sw in &mut ext.switches {
+            sw.evaluate(voltages, gmin, cond, rhs);
+        }
+        for b in &ext.behaviors {
+            b.evaluate(voltages, t_now, cond, rhs);
+        }
+        for tl in &ext.tlines {
+            tl.evaluate(transient, t_now, cond, rhs);
+        }
+        for lt in &ext.ltra {
+            lt.evaluate(transient, t_now, cond, rhs);
+        }
+        for d in &mut ext.osdi {
+            d.evaluate(voltages, transient, t_now, a0, cond, rhs);
         }
         limited
     }

@@ -306,7 +306,7 @@ fn run_once(
     }
     let mut skipped_plots = Vec::new();
     let mut plots = if want_plots && class == NgClass::Ok {
-        rawfile::read_file_lenient_keep(raw, opts.keep)
+        rawfile::read_file_with_complex_keep(raw, opts.keep)
             .map(|l| {
                 skipped_plots = l.skipped;
                 l.plots
@@ -757,7 +757,7 @@ mod tests {
             p
         };
         // exits non-zero
-        let e = version_probe("/bin/false").unwrap_err();
+        let e = version_probe("false").unwrap_err();
         assert!(e.contains("did not exit cleanly"), "{e}");
         // exits 0 but is something else
         let other = mk("other", "echo 'false (GNU coreutils) 9.12'");

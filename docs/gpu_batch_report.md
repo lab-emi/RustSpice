@@ -1,32 +1,44 @@
 # Batched DC operating points: CPU vs CUDA
 
-The RustEDA benchmark page publishes the Ibex RTL-to-GDS campaigns on IHP SG13G2 / EZ130 and a RustSpice-vs-ngspice-45 head-to-head on extracted Ibex RC networks; see the [RustEDA benchmarks](https://lab-emi.github.io/RustEDA/benchmarks/). This page describes how `rustspice bench-batch` times batched DC operating points, without published results.
+Updated **2026-12-05**. This page documents `rustspice bench-batch`, which times batched DC operating points across the CPU solver batch API (`Simulator::run_batch_dc_op`), the batch kernel's pure-Rust `rayon` build (`cpu_ref`), and the optional NVIDIA `cuda-oxide` FP64 PTX kernel. For single-circuit differential benchmarks against `ngspice-47`, see [Benchmark report](benchmark_report.md); for our ETH Zurich Ozaki-II FP64 emulation study and live Apple Silicon Metal GPU benchmarks, see [Ozaki-II FP64 GPU Acceleration](ozaki_gpu_acceleration.md).
 
 ## Workloads
 
-- Circuits: the 32-diode cascade of b6 (MNA dimension 34) and the 100-stage CMOS inverter chain of b4 (200 level-1 MOSFETs with their bulk junctions, MNA dimension 104).
-- Diode cascade, supply corners: V1 swept across the corners.
-- Diode cascade, Monte Carlo corners: V1, every resistor and every diode IS varied (97 parameters per corner).
-- CMOS inverter chain, supply and input corners: VDD and the input varied together.
-- CMOS inverter chain, Monte Carlo corners: VDD, and VTO and KP of every MOSFET (402 parameters per corner).
+- Circuits: the 32-diode cascade of b6 (MNA dimension 34, 390 workspace words per corner) and the 100-stage CMOS inverter chain of b4 (200 level-1 MOSFETs with their bulk junctions, MNA dimension 104, 2,016 workspace words per corner).
+- Diode cascade, supply corners: `V1` swept across `1.5 V` to `5.31 V`.
+- Diode cascade, Monte Carlo corners: `V1`, every resistor, and every diode `IS` varied (`97` parameters per corner).
+- CMOS inverter chain, supply and input corners: `VDD` (`1.8 V` to `3.6 V`) and input (`0` to `VDD`) varied together.
+- CMOS inverter chain, Monte Carlo corners: `VDD`, plus `VTO` and `KP` of every MOSFET (`402` parameters per corner).
 
 ## Method
 
-- Times are end to end: from the `BatchCircuitInput` list to one solution vector per corner, including plan building, parameter mapping, transfers and CPU re-solves.
-- CPU batch API: `Simulator::run_batch_dc_op` (rayon, one topology clone and one full CPU solve per corner). cpu_ref: the batch kernel's CPU build (rayon). CUDA: the same kernel source compiled to PTX by cuda-oxide, one corner per thread, FP64.
-- The GPU's one-off initialisation (driver, context, PTX JIT) is measured once per process and reported separately and in the single-shot column.
+- Times are end to end: from the `BatchCircuitInput` list to one solution vector per corner, including plan building, parameter mapping, transfers, and CPU re-solves.
+- **CPU batch API**: `Simulator::run_batch_dc_op` (`rayon`, one topology clone and one full CPU solve per corner). **`cpu_ref`**: the batch kernel's CPU build (`rayon`). **CUDA**: the same kernel source compiled to PTX by `cuda-oxide`, one corner per thread, FP64.
 - Differences are `max |a - b| / (1 + max(|a|, |b|))` over all corners and unknowns. Every corner the kernel does not converge is re-solved by the CPU solver and counted.
-- The report records the CPU model, the rayon thread count, the host load average at start and end, and the GPU and CUDA driver.
 
-## Recorded agreement
+## Apple M6 12-Core CPU Results (2026-12-05, `rustc 1.100.0`)
 
-The last recorded run (`8f86bb4`, RTX 4090 Laptop GPU) agreed with the kernel's CPU build to at most `5.6e-16` (bit for bit on the MOSFET circuits) and with the CPU solver to at most `1.8e-9` (relative, inside its Newton tolerance). No corner needed a CPU re-solve.
+Measured on Apple M6 (`12` rayon threads, macOS `arm64`, median of 3 repetitions, load average `9.3 -> 12.2`; CUDA not present on macOS, so CUDA columns are not run):
+
+| Workload | Corners | CPU batch API | `cpu_ref` (rayon) | `cpu_ref` Throughput | Max Rel. Diff (`cpu_ref` vs CPU API) | CPU Re-Solves |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| **32-diode supply corners** | 128 | 2.1 ms | **1.3 ms** | 98k corners/s | `1.5e-11` | **0** |
+| **32-diode supply corners** | 1,024 | 9.4 ms | **4.4 ms** | 233k corners/s | `1.7e-11` | **0** |
+| **32-diode supply corners** | 16,384 | 76.0 ms | **45.3 ms** | 362k corners/s | `1.8e-11` | **0** |
+| **32-diode supply corners** | 131,072 | 569 ms | **368 ms** | **356k corners/s** | `1.8e-11` | **0** |
+| **32-diode Monte Carlo** (`97` params) | 16,384 | 87.5 ms | **59.7 ms** | **274k corners/s** | `7.8e-12` | **0** |
+| **100-stage CMOS supply/input** (`200` MOS) | 16,384 | 345 ms | **105 ms** | **156k corners/s** | `1.7e-9` | **0** |
+| **100-stage CMOS Monte Carlo** (`402` params) | 16,384 | 554 ms | **206 ms** | **79.5k corners/s** | `1.6e-14` | **0** |
+
+## Recorded CUDA Agreement (RTX 4090 Laptop GPU)
+
+The last recorded CUDA run (`8f86bb4`, RTX 4090 Laptop GPU) agreed with the kernel's CPU build (`cpu_ref`) to at most `5.6e-16` (bit-for-bit on the MOSFET circuits) and with the CPU solver to at most `1.8e-9` (relative, inside its Newton tolerance). No corner needed a CPU re-solve.
 
 ## Reproduce
 
 ```sh
 cargo build --release -p rustspice-cli
-./target/release/rustspice bench-batch --output target/gpu-batch.md
+./target/release/rustspice bench-batch --output .work/gpu-batch.md
 ```
 
-`--corners`, `--mc-corners`, `--mos-corners` and `--mos-mc-corners` set the corner counts; `--reps` sets the repetitions. Without a usable CUDA GPU, the report says so and runs only the CPU columns.
+`--corners`, `--mc-corners`, `--mos-corners`, and `--mos-mc-corners` set the corner counts; `--reps` sets the repetitions. Without a usable CUDA GPU, the report states so explicitly and runs only the CPU columns.

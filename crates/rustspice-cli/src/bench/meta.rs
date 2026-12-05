@@ -370,6 +370,9 @@ fn valid_id(s: &str) -> bool {
 /// `v(<node>)` / `i(<source>)`, lower case. Node names may carry any printable character a schematic netlist
 /// produces (`n+`, `bus[1]`, `a/b`, `x:y`), except parentheses, commas and blanks.
 fn valid_probe(p: &str) -> bool {
+    if matches!(p, "onoise_spectrum" | "inoise_spectrum") {
+        return true;
+    }
     let ok_chars = |s: &str| {
         !s.is_empty()
             && s.bytes().all(|c| {

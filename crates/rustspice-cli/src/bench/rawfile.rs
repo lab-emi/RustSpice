@@ -16,7 +16,7 @@ pub struct Var {
     pub kind: String,
 }
 
-/// One plot: variables with equally long columns (`cols[var][point]`).
+/// One plot: variables with equally long columns (`cols[var][point]`, plus `cols_imag[var][point]` for complex plots).
 #[derive(Clone, Debug, PartialEq)]
 pub struct Plot {
     pub title: String,
@@ -24,6 +24,8 @@ pub struct Plot {
     pub vars: Vec<Var>,
     pub npoints: usize,
     pub cols: Vec<Vec<f64>>,
+    /// Imaginary components for complex (`.ac`) plots; empty for real plots.
+    pub cols_imag: Vec<Vec<f64>>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -57,7 +59,21 @@ impl Plot {
             .map(|i| self.cols[i].as_slice())
     }
 
-    /// Analysis kind from the plot name (`Operating Point`, `DC transfer characteristic`, `Transient Analysis`).
+    /// Imaginary column of `name` for a complex plot (`None` for real plots or missing variables).
+    pub fn col_imag(&self, name: &str) -> Option<&[f64]> {
+        if self.cols_imag.is_empty() {
+            return None;
+        }
+        let name = name.to_ascii_lowercase();
+        self.vars
+            .iter()
+            .position(|v| v.name == name)
+            .and_then(|i| self.cols_imag.get(i))
+            .map(Vec::as_slice)
+    }
+
+    /// Analysis kind from the plot name (`Operating Point`, `DC transfer characteristic`,
+    /// `Transient Analysis`, `AC Analysis`, `Noise Spectral Density Curves`).
     pub fn kind(&self) -> Option<PlotKind> {
         let p = self.plotname.to_ascii_lowercase();
         if p.starts_with("operating") {
@@ -66,6 +82,10 @@ impl Plot {
             Some(PlotKind::Dc)
         } else if p.contains("transient") {
             Some(PlotKind::Tran)
+        } else if p.starts_with("ac ") || p == "ac" {
+            Some(PlotKind::Ac)
+        } else if p.contains("noise spectral density") {
+            Some(PlotKind::Noise)
         } else {
             None
         }
@@ -77,6 +97,8 @@ pub enum PlotKind {
     Op,
     Dc,
     Tran,
+    Ac,
+    Noise,
 }
 
 impl PlotKind {
@@ -85,6 +107,8 @@ impl PlotKind {
             PlotKind::Op => "Operating Point",
             PlotKind::Dc => "DC transfer characteristic",
             PlotKind::Tran => "Transient Analysis",
+            PlotKind::Ac => "AC Analysis",
+            PlotKind::Noise => "Noise Spectral Density Curves",
         }
     }
     pub fn as_str(self) -> &'static str {
@@ -92,6 +116,8 @@ impl PlotKind {
             PlotKind::Op => "op",
             PlotKind::Dc => "dc",
             PlotKind::Tran => "tran",
+            PlotKind::Ac => "ac",
+            PlotKind::Noise => "noise",
         }
     }
 }
@@ -110,12 +136,19 @@ fn normalize_name(raw: &str) -> String {
     n
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ComplexMode {
+    Refuse,
+    Skip,
+    Read,
+}
+
 pub fn read_file(path: &Path) -> Result<Vec<Plot>, RawError> {
-    Ok(read_path(path, false, None)?.plots)
+    Ok(read_path(path, ComplexMode::Refuse, None)?.plots)
 }
 
 /// Reads and parses the file at `path` through a buffer: only the parsed columns are ever held, never the file.
-fn read_path(path: &Path, lenient: bool, keep: Option<&[String]>) -> Result<Loaded, RawError> {
+fn read_path(path: &Path, mode: ComplexMode, keep: Option<&[String]>) -> Result<Loaded, RawError> {
     let io = |e: io::Error| RawError::Io(format!("{}: {e}", path.display()));
     let f = std::fs::File::open(path).map_err(io)?;
     let len = f.metadata().map_err(io)?.len();
@@ -133,7 +166,7 @@ fn read_path(path: &Path, lenient: bool, keep: Option<&[String]>) -> Result<Load
         len,
         name: path.display().to_string(),
     };
-    parse_src(&mut src, lenient, keep)
+    parse_src(&mut src, mode, keep)
 }
 
 /// The bytes of a rawfile being parsed: in memory (`&[u8]`) or a buffered file, with its length for the truncation
@@ -239,7 +272,7 @@ impl<R: BufRead> Src<R> {
 
 /// Parse every plot in `data`.
 pub fn parse(data: &[u8]) -> Result<Vec<Plot>, RawError> {
-    let loaded = parse_all(data, false, None)?;
+    let loaded = parse_all(data, ComplexMode::Refuse, None)?;
     Ok(loaded.plots)
 }
 
@@ -251,9 +284,9 @@ pub struct Loaded {
     pub skipped: Vec<String>,
 }
 
-/// [`parse`] that skips binary complex plots instead of failing (the suite compares real plots only).
+/// [`parse`] that skips binary complex plots instead of failing.
 pub fn parse_lenient(data: &[u8]) -> Result<Loaded, RawError> {
-    parse_all(data, true, None)
+    parse_all(data, ComplexMode::Skip, None)
 }
 
 /// [`read_file`] with [`parse_lenient`].
@@ -262,19 +295,26 @@ pub fn read_file_lenient(path: &Path) -> Result<Loaded, RawError> {
 }
 
 /// [`read_file_lenient`] keeping, of every plot, only the axis (the first variable) and the variables named in `keep`
-/// (`None`: all of them). The file is read through a buffer and the other columns are skipped row by row, so a
-/// reference with many vectors costs the memory of the few the comparison uses.
+/// (`None`: all of them).
 pub fn read_file_lenient_keep(path: &Path, keep: Option<&[String]>) -> Result<Loaded, RawError> {
-    read_path(path, true, keep)
+    read_path(path, ComplexMode::Skip, keep)
 }
 
-fn parse_all(data: &[u8], lenient: bool, keep: Option<&[String]>) -> Result<Loaded, RawError> {
-    parse_src(&mut Src::of(data), lenient, keep)
+/// Reads real and binary complex plots (such as `.ac`), keeping only the axis and `keep` vectors (`None`: all).
+pub fn read_file_with_complex_keep(
+    path: &Path,
+    keep: Option<&[String]>,
+) -> Result<Loaded, RawError> {
+    read_path(path, ComplexMode::Read, keep)
+}
+
+fn parse_all(data: &[u8], mode: ComplexMode, keep: Option<&[String]>) -> Result<Loaded, RawError> {
+    parse_src(&mut Src::of(data), mode, keep)
 }
 
 fn parse_src<R: BufRead>(
     src: &mut Src<R>,
-    lenient: bool,
+    mode: ComplexMode,
     keep: Option<&[String]>,
 ) -> Result<Loaded, RawError> {
     let mut out = Loaded::default();
@@ -282,7 +322,7 @@ fn parse_src<R: BufRead>(
     // blank lines between plots are skipped
     while src.skip_blank()? {
         any = true;
-        match parse_plot(src, lenient, keep)? {
+        match parse_plot(src, mode, keep)? {
             Parsed::Plot(p) => out.plots.push(p),
             Parsed::Skipped(name) => out.skipped.push(name),
         }
@@ -300,7 +340,7 @@ enum Parsed {
 
 fn parse_plot<R: BufRead>(
     src: &mut Src<R>,
-    lenient: bool,
+    mode: ComplexMode,
     keep: Option<&[String]>,
 ) -> Result<Parsed, RawError> {
     let mut title = String::new();
@@ -341,6 +381,7 @@ fn parse_plot<R: BufRead>(
                             vars,
                             npoints: 0,
                             cols,
+                            cols_imag: Vec::new(),
                         }));
                     }
                     return Err(RawError::Truncated("variable list".to_string()));
@@ -392,22 +433,35 @@ fn parse_plot<R: BufRead>(
             vars.len()
         )));
     }
-    if flags.contains("complex") {
-        if lenient && binary {
-            // 16 bytes per value (real and imaginary part)
-            let need = (nv as u128) * (np as u128) * 16;
-            let avail = src.avail() as u128;
-            if need > avail {
-                return Err(RawError::Truncated(format!(
-                    "complex plot `{plotname}` needs {need} data bytes, {avail} available"
-                )));
+    let is_complex = flags.contains("complex");
+    if is_complex {
+        match mode {
+            ComplexMode::Refuse => {
+                return Err(RawError::Unsupported("complex data".to_string()));
             }
-            src.skip(need as u64)?;
-            return Ok(Parsed::Skipped(plotname));
+            ComplexMode::Skip => {
+                if binary {
+                    let need = (nv as u128) * (np as u128) * 16;
+                    let avail = src.avail() as u128;
+                    if need > avail {
+                        return Err(RawError::Truncated(format!(
+                            "complex plot `{plotname}` needs {need} data bytes, {avail} available"
+                        )));
+                    }
+                    src.skip(need as u64)?;
+                    return Ok(Parsed::Skipped(plotname));
+                }
+                return Err(RawError::Unsupported("complex data".to_string()));
+            }
+            ComplexMode::Read => {
+                if !binary {
+                    return Err(RawError::Unsupported("ASCII complex data".to_string()));
+                }
+            }
         }
-        return Err(RawError::Unsupported("complex data".to_string()));
     }
-    let bytes = (nv as u128) * (np as u128) * 8;
+    let elem_bytes: u128 = if is_complex { 16 } else { 8 };
+    let bytes = (nv as u128) * (np as u128) * elem_bytes;
     if bytes > MAX_PLOT_BYTES as u128 {
         return Err(RawError::Budget(format!(
             "plot `{plotname}` is {nv} vars x {np} points = {bytes} bytes (> {MAX_PLOT_BYTES})"
@@ -422,6 +476,11 @@ fn parse_plot<R: BufRead>(
         kept += usize::from(read);
     }
     let mut cols: Vec<Vec<f64>> = (0..kept).map(|_| Vec::new()).collect();
+    let mut cols_imag: Vec<Vec<f64>> = if is_complex {
+        (0..kept).map(|_| Vec::new()).collect()
+    } else {
+        Vec::new()
+    };
     if binary {
         let need = bytes as u64;
         if src.avail() < need {
@@ -433,19 +492,28 @@ fn parse_plot<R: BufRead>(
         for c in cols.iter_mut() {
             c.reserve_exact(np);
         }
+        for c in cols_imag.iter_mut() {
+            c.reserve_exact(np);
+        }
+        let stride = elem_bytes as usize;
         // row by row: (byte offset in the row, column) of the kept variables
         let picks: Vec<(usize, usize)> = slot
             .iter()
             .enumerate()
-            .filter_map(|(i, s)| s.map(|c| (8 * i, c)))
+            .filter_map(|(i, s)| s.map(|c| (stride * i, c)))
             .collect();
-        let mut row = vec![0u8; if np > 0 { 8 * nv } else { 0 }];
+        let mut row = vec![0u8; if np > 0 { stride * nv } else { 0 }];
         for _ in 0..np {
             src.read_exact(&mut row)?;
             for &(at, c) in &picks {
-                let mut b = [0u8; 8];
-                b.copy_from_slice(&row[at..at + 8]);
-                cols[c].push(f64::from_le_bytes(b));
+                let mut b_re = [0u8; 8];
+                b_re.copy_from_slice(&row[at..at + 8]);
+                cols[c].push(f64::from_le_bytes(b_re));
+                if is_complex {
+                    let mut b_im = [0u8; 8];
+                    b_im.copy_from_slice(&row[at + 8..at + 16]);
+                    cols_imag[c].push(f64::from_le_bytes(b_im));
+                }
             }
         }
     } else {
@@ -487,6 +555,7 @@ fn parse_plot<R: BufRead>(
         vars,
         npoints: np,
         cols,
+        cols_imag,
     }))
 }
 
@@ -598,6 +667,39 @@ pub fn write_rows<W: Write>(
     Ok(())
 }
 
+/// Write one complex plot (e.g. `.ac`, `Flags: complex`) from row-major complex pairs
+/// `rows[point][var] = (re, im)`, with real frequency `axis` as variable 0 `(f, 0.0)`.
+pub fn write_complex_rows<W: Write>(
+    w: &mut W,
+    title: &str,
+    plotname: &str,
+    vars: &[Var],
+    axis: &[f64],
+    rows: &[Vec<(f64, f64)>],
+) -> std::io::Result<()> {
+    write!(
+        w,
+        "Title: {}\nDate: n/a\nCommand: {HEADER_COMMAND}\nPlotname: {}\nFlags: complex\nNo. Variables: {}\nNo. Points: {}",
+        title.replace('\n', " "),
+        plotname,
+        vars.len(),
+        rows.len(),
+    )?;
+    write_header_tail(w, vars)?;
+    let mut buf = Vec::with_capacity(vars.len() * 16);
+    for (k, r) in rows.iter().enumerate() {
+        buf.clear();
+        buf.extend_from_slice(&axis[k].to_le_bytes());
+        buf.extend_from_slice(&0.0_f64.to_le_bytes());
+        for &(re, im) in r {
+            buf.extend_from_slice(&re.to_le_bytes());
+            buf.extend_from_slice(&im.to_le_bytes());
+        }
+        w.write_all(&buf)?;
+    }
+    Ok(())
+}
+
 pub fn write_file(path: &Path, plots: &[Plot]) -> std::io::Result<()> {
     let f = std::fs::File::create(path)?;
     let mut w = std::io::BufWriter::with_capacity(1 << 20, f);
@@ -626,6 +728,7 @@ mod tests {
                 ],
                 npoints: 1,
                 cols: vec![vec![1.5], vec![-2.5e-3]],
+                cols_imag: Vec::new(),
             },
             Plot {
                 title: "t".into(),
@@ -642,6 +745,7 @@ mod tests {
                 ],
                 npoints: 3,
                 cols: vec![vec![0.0, 1e-9, 2e-9], vec![0.0, 0.5, f64::MIN_POSITIVE]],
+                cols_imag: Vec::new(),
             },
         ]
     }
@@ -747,7 +851,9 @@ mod tests {
         assert_eq!(got[1].npoints, 3);
         // ASCII plots too
         let txt = "Title: x\nPlotname: DC transfer characteristic\nFlags: real\nNo. Variables: 3\nNo. Points: 2\nVariables:\n\t0\tV(v-sweep)\tvoltage\n\t1\tV1#branch\tcurrent\n\t2\tv(b)\tvoltage\nValues:\n 0\t0.0\n\t-1.0e-3\n\t5\n 1\t1.0\n\t-2.0e-3\n\t6\n";
-        let p = parse_all(txt.as_bytes(), true, Some(&keep)).unwrap().plots;
+        let p = parse_all(txt.as_bytes(), ComplexMode::Skip, Some(&keep))
+            .unwrap()
+            .plots;
         assert_eq!(p[0].cols, vec![vec![0.0, 1.0], vec![5.0, 6.0]]);
     }
 
@@ -902,7 +1008,9 @@ mod tests {
         let kept = read_file_lenient_keep(&path, Some(&keep)).unwrap();
         assert_eq!(
             kept.plots,
-            parse_all(&buf, true, Some(&keep)).unwrap().plots
+            parse_all(&buf, ComplexMode::Skip, Some(&keep))
+                .unwrap()
+                .plots
         );
         assert_eq!(
             kept.plots[0].cols,

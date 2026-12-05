@@ -42,6 +42,9 @@ enum Commands {
         /// Hardware execution backend (`cpu`, `metal`, `cuda-tile`, `cuda-simt`, `wasm`)
         #[arg(long, default_value = "cpu")]
         backend: String,
+        /// Pre-load one or more OpenVAF-compiled `.osdi` compact model shared libraries (repeatable)
+        #[arg(long = "osdi")]
+        osdi: Vec<PathBuf>,
         /// Write an ngspice-compatible binary rawfile (one plot per analysis, in execution order)
         #[arg(long)]
         raw: Option<PathBuf>,
@@ -95,6 +98,12 @@ enum Commands {
     BenchNgspice(bench::legacy::LegacyArgs),
     /// Time batched DC operating points on the CPU batch API, the batch kernel's CPU build and a CUDA GPU
     BenchBatch(bench::batch_gpu::BatchArgs),
+    /// Benchmark ETH Zurich Ozaki-II FP64 DGEMM & Complex 3M ZGEMM emulation on Apple Metal GPU vs CPU FP64
+    BenchOzaki {
+        /// Repetitions per matrix size (median reported)
+        #[arg(long, default_value_t = 5)]
+        reps: usize,
+    },
 }
 
 fn select_backend(name: &str) -> Result<Arc<dyn ComputeBackend>, String> {
@@ -116,6 +125,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         Commands::Run {
             netlist,
             backend,
+            osdi,
             raw,
             stats,
             internal_points,
@@ -145,6 +155,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             if let Err(e) = run_deck(
                 &netlist,
                 &backend,
+                &osdi,
                 raw.as_deref(),
                 stats.as_deref(),
                 internal_points,
@@ -229,7 +240,229 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         Commands::BenchBatch(args) => {
             std::process::exit(bench::batch_gpu::run(args));
         }
+        Commands::BenchOzaki { reps } => {
+            run_bench_ozaki(reps)?;
+        }
     }
+    Ok(())
+}
+
+fn run_bench_ozaki(reps: usize) -> Result<(), Box<dyn std::error::Error>> {
+    use rustspice_backend_metal::ozaki::{
+        ldexp_f64, ozaki_dgemm_cpu, ozaki_zgemm_3m_with, rel_frobenius_err, ruiz_equilibrate,
+        OzakiScheme,
+    };
+
+    let make_mat = |rows: usize, cols: usize, seed: u64, row_exp: bool| -> Vec<f64> {
+        let mut s = seed;
+        let mut out = vec![0.0_f64; rows * cols];
+        for i in 0..rows {
+            let e = if row_exp {
+                ((i * 7) % 40) as i32 - 20
+            } else {
+                0
+            };
+            for j in 0..cols {
+                s = s
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add(1442695040888963407);
+                let u = ((s >> 11) as f64) * (1.0 / ((1u64 << 53) as f64));
+                let v = 2.0 * u - 1.0;
+                out[i * cols + j] = if row_exp {
+                    ldexp_f64(v, e)
+                } else {
+                    let ej = ((j * 11) % 40) as i32 - 20;
+                    ldexp_f64(v, ej)
+                };
+            }
+        }
+        out
+    };
+
+    let faer_dgemm = |a: &[f64],
+                      b: &[f64],
+                      m: usize,
+                      n: usize,
+                      k: usize,
+                      par: faer::Parallelism|
+     -> (Vec<f64>, f64) {
+        let mut fa = faer::Mat::<f64>::zeros(m, k);
+        let mut fb = faer::Mat::<f64>::zeros(k, n);
+        let mut fc = faer::Mat::<f64>::zeros(m, n);
+        for i in 0..m {
+            for p in 0..k {
+                fa[(i, p)] = a[i * k + p];
+            }
+        }
+        for p in 0..k {
+            for j in 0..n {
+                fb[(p, j)] = b[p * n + j];
+            }
+        }
+        // 1 warmup
+        faer::linalg::matmul::matmul(fc.as_mut(), fa.as_ref(), fb.as_ref(), None, 1.0, par);
+        let mut times = Vec::with_capacity(reps.max(1));
+        for _ in 0..reps.max(1) {
+            let t0 = Instant::now();
+            faer::linalg::matmul::matmul(fc.as_mut(), fa.as_ref(), fb.as_ref(), None, 1.0, par);
+            times.push(t0.elapsed().as_secs_f64() * 1e3);
+        }
+        times.sort_by(|x, y| x.total_cmp(y));
+        let mut out = vec![0.0_f64; m * n];
+        for i in 0..m {
+            for j in 0..n {
+                out[i * n + j] = fc[(i, j)];
+            }
+        }
+        (out, times[times.len() / 2])
+    };
+
+    println!("=== ETH Zurich Ozaki-II (arXiv:2609.37693v1) FP64 Emulation Benchmark ===");
+    println!("Protocol: ETH Table II (N(0,1)*2^e, e in [-20, 20)), reps={reps} median");
+    println!();
+
+    #[cfg(target_os = "macos")]
+    {
+        let gpu = rustspice_backend_metal::metal_gpu::MetalOzakiGpu::new()
+            .map_err(|e| format!("Metal GPU init failed: {e}"))?;
+        let ncpu = std::thread::available_parallelism()
+            .map(|p| p.get())
+            .unwrap_or(1);
+        println!(
+            "Hardware: {} (Metal UMA zero-copy, MPS FP16->FP32 + GPU U192->FP64 CRT) vs CPU {ncpu}T faer FP64",
+            gpu.device_name()
+        );
+        println!(
+            "{:<6} {:<8} {:>9} {:>9} {:>9} {:>9} {:>9} {:>9} {:>10} {:>10}",
+            "n",
+            "scheme",
+            "CPU-1T",
+            "CPU-NT",
+            "GPU-tot",
+            "Scale",
+            "GPU-MM",
+            "GPU-CRT",
+            "GPU-GFL/s",
+            "RelFrobErr"
+        );
+        println!("{}", "-".repeat(102));
+
+        for &n in &[256usize, 512, 1024, 2048, 4096] {
+            let a = make_mat(n, n, 0x100 + n as u64, true);
+            let b = make_mat(n, n, 0x200 + n as u64, false);
+            let flops = 2.0 * (n as f64).powi(3);
+
+            let (c_ref, t_cpu_1t) = faer_dgemm(&a, &b, n, n, n, faer::Parallelism::None);
+            let (_, t_cpu_nt) = faer_dgemm(&a, &b, n, n, n, faer::Parallelism::Rayon(0));
+
+            let scheme = OzakiScheme::best_for_metal_k(n);
+            let label = match scheme {
+                OzakiScheme::MetalFp16Slab16 => "M16-16",
+                OzakiScheme::MetalFp16ZeroSlab17 => "M16-17",
+                OzakiScheme::MetalFp16ZeroSlab19 => "M16-19",
+                _ => "other",
+            };
+            let (c_gpu, t_gpu) = gpu
+                .dgemm_f64_steady(&a, &b, n, n, n, scheme, reps)
+                .map_err(|e| format!("Metal Ozaki failed at n={n}: {e}"))?;
+            let err = rel_frobenius_err(&c_gpu, &c_ref);
+            let gpu_gflops = flops / (t_gpu.total_ms * 1e-3) / 1e9;
+            let cpu_1t_gflops = flops / (t_cpu_1t * 1e-3) / 1e9;
+            let cpu_nt_gflops = flops / (t_cpu_nt * 1e-3) / 1e9;
+            println!(
+                "{:<6} {:<8} {:>7.2}ms {:>7.2}ms {:>7.2}ms {:>7.2}ms {:>7.2}ms {:>7.2}ms {:>9.1} {:>10.2e}  (1T={:.1}, NT={:.1}, vs1T={:.2}x, vsNT={:.2}x)",
+                n,
+                label,
+                t_cpu_1t,
+                t_cpu_nt,
+                t_gpu.total_ms,
+                t_gpu.scale_reduce_ms,
+                t_gpu.gemm_ms,
+                t_gpu.crt_reconstruct_ms,
+                gpu_gflops,
+                err,
+                cpu_1t_gflops,
+                cpu_nt_gflops,
+                t_cpu_1t / t_gpu.total_ms,
+                t_cpu_nt / t_gpu.total_ms,
+            );
+        }
+
+        // Complex 3M ZGEMM test at n = 1024 (e.g. batched multi-port .ac Schur panel)
+        println!();
+        let nc = 1024usize;
+        let ar = make_mat(nc, nc, 11, true);
+        let ai = make_mat(nc, nc, 12, true);
+        let br = make_mat(nc, nc, 13, false);
+        let bi = make_mat(nc, nc, 14, false);
+        let (zr, zi, tz) = ozaki_zgemm_3m_with(&ar, &ai, &br, &bi, nc, nc, nc, |x, y, m, n, k| {
+            gpu.dgemm_f64_steady(x, y, m, n, k, OzakiScheme::MetalFp16Slab16, 3)
+                .expect("Metal 3M ZGEMM")
+        });
+        let (p1, t_r1) = faer_dgemm(&ar, &br, nc, nc, nc, faer::Parallelism::Rayon(0));
+        let (p2, _) = faer_dgemm(&ai, &bi, nc, nc, nc, faer::Parallelism::Rayon(0));
+        let (p3, _) = faer_dgemm(&ar, &bi, nc, nc, nc, faer::Parallelism::Rayon(0));
+        let (p4, _) = faer_dgemm(&ai, &br, nc, nc, nc, faer::Parallelism::Rayon(0));
+        let ref_re: Vec<f64> = p1.iter().zip(&p2).map(|(x, y)| x - y).collect();
+        let ref_im: Vec<f64> = p3.iter().zip(&p4).map(|(x, y)| x + y).collect();
+        let err_re = rel_frobenius_err(&zr, &ref_re);
+        let err_im = rel_frobenius_err(&zi, &ref_im);
+        let zflops = 8.0 * (nc as f64).powi(3);
+        println!(
+            "Complex 3M ZGEMM (n={nc}, 3x16=48 Metal GEMMs vs 4x native): GPU {:.2} ms ({:.1} eff FP64 GFLOP/s), CPU-NT ~{:.2} ms | err_re={:.2e}, err_im={:.2e}",
+            tz.total_ms,
+            zflops / (tz.total_ms * 1e-3) / 1e9,
+            4.0 * t_r1,
+            err_re,
+            err_im
+        );
+    }
+
+    // SPICE 10^8 intra-row dynamic-range skew experiment (ETH Section VIII-E)
+    println!();
+    println!("=== SPICE Skewed-Row Conditioning Study (10^8 intra-row ratio, n=64) ===");
+    let ns = 64usize;
+    let mut a_sk = make_mat(ns, ns, 777, false);
+    let mut b_sk = make_mat(ns, ns, 888, false);
+    for i in 0..ns {
+        for p in 0..16 {
+            a_sk[i * ns + p] *= 1e4;
+            b_sk[p * ns + i] *= 1e-4;
+        }
+        for p in 16..ns {
+            a_sk[i * ns + p] *= 1e-4;
+            b_sk[p * ns + i] *= 1e4;
+        }
+    }
+    let (c_sk_ref, _) = faer_dgemm(&a_sk, &b_sk, ns, ns, ns, faer::Parallelism::None);
+    let (c_plain, _) = ozaki_dgemm_cpu(&a_sk, &b_sk, ns, ns, ns, OzakiScheme::Int8Eth16);
+    let (c_wide, _) = ozaki_dgemm_cpu(&a_sk, &b_sk, ns, ns, ns, OzakiScheme::Int8SpiceWidened20);
+    let (dr, dc, a_eq) = ruiz_equilibrate(&a_sk, ns, ns, 6);
+    let mut b_sc = b_sk.clone();
+    for p in 0..ns {
+        for j in 0..ns {
+            b_sc[p * ns + j] /= dc[p];
+        }
+    }
+    let (mut c_ruiz, _) = ozaki_dgemm_cpu(&a_eq, &b_sc, ns, ns, ns, OzakiScheme::Int8Eth16);
+    for i in 0..ns {
+        for j in 0..ns {
+            c_ruiz[i * ns + j] /= dr[i];
+        }
+    }
+    println!(
+        "  Plain INT8-16 (53b)        : rel_frob_err = {:.3e} (degraded by intra-row skew per ETH Sec VIII-E)",
+        rel_frobenius_err(&c_plain, &c_sk_ref)
+    );
+    println!(
+        "  Widened SPICE INT8-20 (67b): rel_frob_err = {:.3e} (+14 bits per operand)",
+        rel_frobenius_err(&c_wide, &c_sk_ref)
+    );
+    println!(
+        "  Ruiz-Equilibrated INT8-16  : rel_frob_err = {:.3e} (power-of-two D_r A D_c, zero extra GEMMs!)",
+        rel_frobenius_err(&c_ruiz, &c_sk_ref)
+    );
+
     Ok(())
 }
 
@@ -285,11 +518,22 @@ fn raw_vars(labels: &[String]) -> Vec<bench::rawfile::Var> {
         .collect()
 }
 
-/// Peak resident set (`VmHWM`) of this process in KiB, if `/proc` is available.
+/// Peak resident set of this process in KiB (`VmHWM` on Linux, `ri_lifetime_max_phys_footprint` on macOS).
+#[cfg(target_os = "linux")]
 fn peak_rss_kib() -> Option<u64> {
     let s = fs::read_to_string("/proc/self/status").ok()?;
     let line = s.lines().find(|l| l.starts_with("VmHWM:"))?;
     line.split_whitespace().nth(1)?.parse().ok()
+}
+
+#[cfg(target_os = "macos")]
+fn peak_rss_kib() -> Option<u64> {
+    bench::rustsim::read_vm_status(std::process::id()).and_then(|v| v.hwm_kib.or(v.rss_kib))
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+fn peak_rss_kib() -> Option<u64> {
+    None
 }
 
 #[derive(Default, serde::Serialize)]
@@ -335,9 +579,11 @@ fn report_diagnostics(diags: &[Diagnostic]) -> usize {
 
 /// `rustspice run`: unchanged stdout; optionally a rawfile (written while the analyses run, see [`raw_out`], and
 /// only kept when every analysis succeeded) and a stats JSON (also written on failure, with `status = "error: ..."`).
+#[allow(clippy::too_many_arguments)]
 fn run_deck(
     netlist: &std::path::Path,
     backend: &str,
+    osdi: &[PathBuf],
     raw: Option<&std::path::Path>,
     stats_path: Option<&std::path::Path>,
     internal_points: bool,
@@ -352,6 +598,7 @@ fn run_deck(
     let result = run_deck_inner(
         netlist,
         backend,
+        osdi,
         raw,
         &mut stats,
         internal_points,
@@ -373,9 +620,11 @@ fn run_deck(
     result
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run_deck_inner(
     netlist: &std::path::Path,
     backend: &str,
+    osdi: &[PathBuf],
     raw: Option<&std::path::Path>,
     stats: &mut RunStats,
     internal_points: bool,
@@ -384,7 +633,7 @@ fn run_deck_inner(
 ) -> Result<(), Box<dyn std::error::Error>> {
     let backend_arc = select_backend(backend)?;
     let t0 = Instant::now();
-    let parsed = rustspice_core::parse_netlist_file(netlist, limits)?;
+    let parsed = rustspice_core::parse_netlist_file_with_osdi(netlist, limits, osdi)?;
     stats.parse_us = Some(t0.elapsed().as_secs_f64() * 1e6);
     let n_warnings = report_diagnostics(&parsed.diagnostics);
     for r in &parsed.resistors {
@@ -577,6 +826,123 @@ fn run_deck_inner(
                 total_us += run_us;
                 total_pts += n;
                 kinds.push("tran");
+            }
+            AnalysisCmd::Ac {
+                sweep,
+                points,
+                fstart,
+                fstop,
+            } => {
+                let t_run = Instant::now();
+                let res = sim.run_ac(sweep, points, fstart, fstop)?;
+                let run_us = t_run.elapsed().as_secs_f64() * 1e6;
+                println!(
+                    "[AC Sweep] {} frequency points from {:.3e} Hz to {:.3e} Hz ({:.1} us)",
+                    res.frequencies.len(),
+                    fstart,
+                    fstop,
+                    run_us
+                );
+                let n = res.frequencies.len() as u64;
+                stats.analyses.push(AnalysisStat {
+                    analysis: "ac",
+                    analysis_us: Some(run_us),
+                    points: Some(n),
+                });
+                total_us += run_us;
+                total_pts += n;
+                kinds.push("ac");
+                if let Some(out) = raw_out.as_mut() {
+                    let mut vars = vec![bench::rawfile::Var {
+                        name: "frequency".to_string(),
+                        kind: "frequency".to_string(),
+                    }];
+                    vars.extend(raw_vars(&labels));
+                    let rows: Vec<Vec<(f64, f64)>> = res
+                        .solutions
+                        .iter()
+                        .map(|r| cols.iter().map(|&c| r[c]).collect())
+                        .collect();
+                    out.write_complex_plot(&title, "AC Analysis", &vars, &res.frequencies, &rows);
+                }
+            }
+            AnalysisCmd::Noise {
+                out_pos,
+                out_neg,
+                input_src,
+                sweep,
+                points,
+                fstart,
+                fstop,
+            } => {
+                let t_run = Instant::now();
+                let res =
+                    sim.run_noise(out_pos, out_neg, &input_src, sweep, points, fstart, fstop)?;
+                let run_us = t_run.elapsed().as_secs_f64() * 1e6;
+                println!(
+                    "[Noise] {} frequency points ({:.3e}..{:.3e} Hz, onoise_total = {:.4e} V, inoise_total = {:.4e} V, {:.1} us)",
+                    res.frequencies.len(),
+                    fstart,
+                    fstop,
+                    res.onoise_total,
+                    res.inoise_total,
+                    run_us
+                );
+                let n = res.frequencies.len() as u64;
+                stats.analyses.push(AnalysisStat {
+                    analysis: "noise",
+                    analysis_us: Some(run_us),
+                    points: Some(n),
+                });
+                total_us += run_us;
+                total_pts += n;
+                kinds.push("noise");
+                if let Some(out) = raw_out.as_mut() {
+                    let spec_vars = vec![
+                        bench::rawfile::Var {
+                            name: "frequency".to_string(),
+                            kind: "frequency".to_string(),
+                        },
+                        bench::rawfile::Var {
+                            name: "onoise_spectrum".to_string(),
+                            kind: "voltage-density".to_string(),
+                        },
+                        bench::rawfile::Var {
+                            name: "inoise_spectrum".to_string(),
+                            kind: "voltage-density".to_string(),
+                        },
+                    ];
+                    let spec_rows: Vec<Vec<f64>> = res
+                        .onoise_spectrum
+                        .iter()
+                        .zip(&res.inoise_spectrum)
+                        .map(|(&o, &i)| vec![o, i])
+                        .collect();
+                    out.write_plot(
+                        &title,
+                        "Noise Spectral Density Curves",
+                        &spec_vars,
+                        Some(&res.frequencies),
+                        &spec_rows,
+                    );
+                    let tot_vars = vec![
+                        bench::rawfile::Var {
+                            name: "v(onoise_total)".to_string(),
+                            kind: "voltage".to_string(),
+                        },
+                        bench::rawfile::Var {
+                            name: "v(inoise_total)".to_string(),
+                            kind: "voltage".to_string(),
+                        },
+                    ];
+                    out.write_plot(
+                        &title,
+                        "Integrated Noise",
+                        &tot_vars,
+                        None,
+                        &[vec![res.onoise_total, res.inoise_total]],
+                    );
+                }
             }
         }
     }

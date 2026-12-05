@@ -576,6 +576,9 @@ pub struct MosfetModelParams {
     pub process: MosProcess,
     #[serde(default)]
     pub parasitics: MosParasitics,
+    /// Additional parameters for `LEVEL=2, 3, 4 (BSIM1), 6 (MOS6)` models (`None` for Level-1).
+    #[serde(default)]
+    pub adv: Option<Box<crate::mos_models::MosAdvModelParams>>,
 }
 
 impl Default for MosfetModelParams {
@@ -597,6 +600,7 @@ impl Default for MosfetModelParams {
             tnom: None,
             process: MosProcess::default(),
             parasitics: MosParasitics::default(),
+            adv: None,
         }
     }
 }
@@ -719,6 +723,12 @@ pub struct VoltageSourceInstance {
     pub n_pos: usize,
     pub n_neg: usize,
     pub waveform: SourceWaveform,
+    /// Small-signal AC magnitude (`AC <mag> [<phase>]`, default `0.0`).
+    #[serde(default)]
+    pub ac_mag: f64,
+    /// Small-signal AC phase in degrees (`AC <mag> [<phase>]`, default `0.0`).
+    #[serde(default)]
+    pub ac_phase_deg: f64,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -727,6 +737,12 @@ pub struct CurrentSourceInstance {
     pub n_pos: usize,
     pub n_neg: usize,
     pub waveform: SourceWaveform,
+    /// Small-signal AC magnitude (`AC <mag> [<phase>]`, default `0.0`).
+    #[serde(default)]
+    pub ac_mag: f64,
+    /// Small-signal AC phase in degrees (`AC <mag> [<phase>]`, default `0.0`).
+    #[serde(default)]
+    pub ac_phase_deg: f64,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -767,6 +783,311 @@ pub struct MosfetInstance {
     pub geom: MosGeometry,
 }
 
+/// Polarity of a BJT (`NPN` or `PNP`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum BjtType {
+    Npn,
+    Pnp,
+}
+
+impl BjtType {
+    #[inline]
+    pub fn sign(self) -> f64 {
+        match self {
+            Self::Npn => 1.0,
+            Self::Pnp => -1.0,
+        }
+    }
+}
+
+/// SPICE `.model ... NPN/PNP(...)` Gummel-Poon parameters.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct BjtModelParams {
+    pub name: String,
+    pub bjt_type: BjtType,
+    pub is: f64,
+    pub bf: f64,
+    pub br: f64,
+    pub nf: f64,
+    pub nr: f64,
+    pub vaf: Option<f64>,
+    pub var: Option<f64>,
+    pub ikf: Option<f64>,
+    pub ikr: Option<f64>,
+    pub ise: f64,
+    pub ne: f64,
+    pub isc: f64,
+    pub nc: f64,
+    pub rb: f64,
+    pub rc: f64,
+    pub re: f64,
+    pub cje: f64,
+    pub vje: f64,
+    pub mje: f64,
+    pub cjc: f64,
+    pub vjc: f64,
+    pub mjc: f64,
+    pub fc: f64,
+    pub tf: f64,
+    pub tr: f64,
+    pub eg: Option<f64>,
+    pub xti: Option<f64>,
+    pub tnom: Option<f64>,
+}
+
+impl Default for BjtModelParams {
+    fn default() -> Self {
+        Self {
+            name: "NPN".to_string(),
+            bjt_type: BjtType::Npn,
+            is: 1e-16,
+            bf: 100.0,
+            br: 1.0,
+            nf: 1.0,
+            nr: 1.0,
+            vaf: None,
+            var: None,
+            ikf: None,
+            ikr: None,
+            ise: 0.0,
+            ne: 1.5,
+            isc: 0.0,
+            nc: 2.0,
+            rb: 0.0,
+            rc: 0.0,
+            re: 0.0,
+            cje: 0.0,
+            vje: 0.75,
+            mje: 0.33,
+            cjc: 0.0,
+            vjc: 0.75,
+            mjc: 0.33,
+            fc: 0.5,
+            tf: 0.0,
+            tr: 0.0,
+            eg: None,
+            xti: None,
+            tnom: None,
+        }
+    }
+}
+
+/// SPICE `.model ... NJF/PJF(...)` JFET parameters.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct JfetModelParams {
+    pub name: String,
+    pub is_p: bool,
+    pub vto: f64,
+    pub beta: f64,
+    pub lambda: f64,
+    pub rd: f64,
+    pub rs: f64,
+    pub is: f64,
+    pub cgs: f64,
+    pub cgd: f64,
+    pub pb: f64,
+    pub fc: f64,
+    pub tnom: Option<f64>,
+}
+
+impl Default for JfetModelParams {
+    fn default() -> Self {
+        Self {
+            name: "NJF".to_string(),
+            is_p: false,
+            vto: -2.0,
+            beta: 1e-4,
+            lambda: 0.0,
+            rd: 0.0,
+            rs: 0.0,
+            is: 1e-14,
+            cgs: 0.0,
+            cgd: 0.0,
+            pb: 1.0,
+            fc: 0.5,
+            tnom: None,
+        }
+    }
+}
+
+/// SPICE `.model ... NMF/PMF(...)` Statz MESFET parameters.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct MesfetModelParams {
+    pub name: String,
+    pub is_p: bool,
+    pub vto: f64,
+    pub beta: f64,
+    pub b: f64,
+    pub alpha: f64,
+    pub lambda: f64,
+    pub rd: f64,
+    pub rs: f64,
+    pub is: f64,
+    pub cgs: f64,
+    pub cgd: f64,
+    pub pb: f64,
+    pub fc: f64,
+    pub tnom: Option<f64>,
+}
+
+impl Default for MesfetModelParams {
+    fn default() -> Self {
+        Self {
+            name: "NMF".to_string(),
+            is_p: false,
+            vto: -2.0,
+            beta: 2.5e-3,
+            b: 0.3,
+            alpha: 2.0,
+            lambda: 0.0,
+            rd: 0.0,
+            rs: 0.0,
+            is: 1e-14,
+            cgs: 0.0,
+            cgd: 0.0,
+            pb: 1.0,
+            fc: 0.5,
+            tnom: None,
+        }
+    }
+}
+
+/// SPICE `.model ... SW(...)` or `CSW(...)` switch parameters.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct SwitchModelParams {
+    pub name: String,
+    pub is_current: bool,
+    pub threshold: f64,
+    pub hysteresis: f64,
+    pub ron: f64,
+    pub roff: f64,
+}
+
+impl Default for SwitchModelParams {
+    fn default() -> Self {
+        Self {
+            name: "SW".to_string(),
+            is_current: false,
+            threshold: 0.0,
+            hysteresis: 0.0,
+            ron: 1.0,
+            roff: 1e12,
+        }
+    }
+}
+
+/// SPICE `.model ... LTRA(...)` lossy transmission line parameters.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct LtraModelParams {
+    pub name: String,
+    pub r: f64,
+    pub l: f64,
+    pub c: f64,
+    pub g: f64,
+    pub len: f64,
+}
+
+impl Default for LtraModelParams {
+    fn default() -> Self {
+        Self {
+            name: "LTRA".to_string(),
+            r: 0.0,
+            l: 0.0,
+            c: 0.0,
+            g: 0.0,
+            len: 1.0,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct BjtInstance {
+    pub name: String,
+    pub n_collector: usize,
+    pub n_base: usize,
+    pub n_emitter: usize,
+    pub n_substrate: Option<usize>,
+    pub model: String,
+    pub area: f64,
+    pub temp: Option<f64>,
+    pub dtemp: Option<f64>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct JfetInstance {
+    pub name: String,
+    pub n_drain: usize,
+    pub n_gate: usize,
+    pub n_source: usize,
+    pub model: String,
+    pub area: f64,
+    pub temp: Option<f64>,
+    pub dtemp: Option<f64>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct MesfetInstance {
+    pub name: String,
+    pub n_drain: usize,
+    pub n_gate: usize,
+    pub n_source: usize,
+    pub model: String,
+    pub area: f64,
+    pub temp: Option<f64>,
+    pub dtemp: Option<f64>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct SwitchInstance {
+    pub name: String,
+    pub n_pos: usize,
+    pub n_neg: usize,
+    pub nc_pos: usize,
+    pub nc_neg: usize,
+    pub model: String,
+    pub init_on: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct CurrentSwitchInstance {
+    pub name: String,
+    pub n_pos: usize,
+    pub n_neg: usize,
+    pub control: String,
+    pub model: String,
+    pub init_on: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct BehaviorInstance {
+    pub name: String,
+    pub n_pos: usize,
+    pub n_neg: usize,
+    pub is_voltage: bool,
+    pub expr: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct TlineInstance {
+    pub name: String,
+    pub p1_pos: usize,
+    pub p1_neg: usize,
+    pub p2_pos: usize,
+    pub p2_neg: usize,
+    pub z0: f64,
+    pub td: f64,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct LtraInstance {
+    pub name: String,
+    pub p1_pos: usize,
+    pub p1_neg: usize,
+    pub p2_pos: usize,
+    pub p2_neg: usize,
+    pub model: String,
+}
+
 fn unit_multiplier() -> f64 {
     1.0
 }
@@ -780,7 +1101,18 @@ pub struct DcSweep {
     pub step: f64,
 }
 
-/// Simulation analysis command parsed from `.op`, `.dc`, or `.tran`.
+/// Frequency sweep spacing for `.ac` and `.noise` analyses.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum AcSweepType {
+    /// Points per decade (`DEC`).
+    Dec,
+    /// Points per octave (`OCT`).
+    Oct,
+    /// Linear total number of points (`LIN`).
+    Lin,
+}
+
+/// Simulation analysis command parsed from `.op`, `.dc`, `.tran`, `.ac`, or `.noise`.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub enum AnalysisCmd {
     /// DC Operating Point (`.op`).
@@ -805,6 +1137,44 @@ pub enum AnalysisCmd {
         #[serde(default)]
         uic: bool,
     },
+    /// Small-Signal AC Frequency Sweep (`.ac <dec|oct|lin> <points> <fstart> <fstop>`).
+    Ac {
+        sweep: AcSweepType,
+        points: usize,
+        fstart: f64,
+        fstop: f64,
+    },
+    /// Small-Signal Noise Spectral & Integrated Analysis
+    /// (`.noise v(<out>[,<ref>]) <input_src> <dec|oct|lin> <points> <fstart> <fstop>`).
+    Noise {
+        out_pos: usize,
+        out_neg: usize,
+        input_src: String,
+        sweep: AcSweepType,
+        points: usize,
+        fstart: f64,
+        fstop: f64,
+    },
+}
+
+/// SPICE `.model <name> <osdi_module>(...)` card backed by an OpenVAF OSDI shared library.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct OsdiModelCard {
+    pub name: String,
+    pub module_name: String,
+    pub params: FxHashMap<String, f64>,
+}
+
+/// SPICE `N<name> <n1> ... <nk> <model> [k=v ...]` (or `M<name>` mapped to an OSDI model) instance.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct OsdiDeviceInstance {
+    pub name: String,
+    pub nodes: Vec<usize>,
+    pub model: String,
+    pub params: FxHashMap<String, f64>,
+    pub m: f64,
+    pub temp: Option<f64>,
+    pub dtemp: Option<f64>,
 }
 
 /// Complete parsed SPICE circuit netlist representation.
@@ -823,6 +1193,22 @@ pub struct Netlist {
     pub resistor_models: FxHashMap<String, ResistorModel>,
     #[serde(default)]
     pub capacitor_models: FxHashMap<String, CapacitorModel>,
+    #[serde(default)]
+    pub bjt_models: FxHashMap<String, BjtModelParams>,
+    #[serde(default)]
+    pub jfet_models: FxHashMap<String, JfetModelParams>,
+    #[serde(default)]
+    pub mesfet_models: FxHashMap<String, MesfetModelParams>,
+    #[serde(default)]
+    pub switch_models: FxHashMap<String, SwitchModelParams>,
+    #[serde(default)]
+    pub ltra_models: FxHashMap<String, LtraModelParams>,
+    #[serde(default)]
+    pub osdi_libraries: Vec<String>,
+    #[serde(default)]
+    pub osdi_models: FxHashMap<String, OsdiModelCard>,
+    #[serde(default)]
+    pub osdi_devices: Vec<OsdiDeviceInstance>,
     pub resistors: Vec<ResistorInstance>,
     pub capacitors: Vec<CapacitorInstance>,
     pub inductors: Vec<InductorInstance>,
@@ -831,6 +1217,22 @@ pub struct Netlist {
     pub i_sources: Vec<CurrentSourceInstance>,
     pub diodes: Vec<DiodeInstance>,
     pub mosfets: Vec<MosfetInstance>,
+    #[serde(default)]
+    pub bjts: Vec<BjtInstance>,
+    #[serde(default)]
+    pub jfets: Vec<JfetInstance>,
+    #[serde(default)]
+    pub mesfets: Vec<MesfetInstance>,
+    #[serde(default)]
+    pub switches: Vec<SwitchInstance>,
+    #[serde(default)]
+    pub cswitches: Vec<CurrentSwitchInstance>,
+    #[serde(default)]
+    pub behaviors: Vec<BehaviorInstance>,
+    #[serde(default)]
+    pub tlines: Vec<TlineInstance>,
+    #[serde(default)]
+    pub ltras: Vec<LtraInstance>,
     #[serde(default)]
     pub vcvs: Vec<VcvsInstance>,
     #[serde(default)]
@@ -914,6 +1316,9 @@ impl Netlist {
             + self.inductors.len()
             + self.vcvs.len()
             + self.ccvs.len()
+            + self.behaviors.iter().filter(|b| b.is_voltage).count()
+            + 2 * self.tlines.len()
+            + 2 * self.ltras.len()
     }
 
     /// Fails if a source amplitude / frequency or an analysis bound is infinite or NaN.
@@ -1012,6 +1417,16 @@ impl Netlist {
                         return fail(".tran", f, v);
                     }
                 }
+                AnalysisCmd::Ac { fstart, fstop, .. } => {
+                    if let Some((f, v)) = bad(&[("fstart", *fstart), ("fstop", *fstop)]) {
+                        return fail(".ac", f, v);
+                    }
+                }
+                AnalysisCmd::Noise { fstart, fstop, .. } => {
+                    if let Some((f, v)) = bad(&[("fstart", *fstart), ("fstop", *fstop)]) {
+                        return fail(".noise", f, v);
+                    }
+                }
             }
         }
         Ok(())
@@ -1076,6 +1491,8 @@ impl CircuitBuilder {
             n_pos: p,
             n_neg: n,
             waveform: SourceWaveform::Dc(v),
+            ac_mag: 0.0,
+            ac_phase_deg: 0.0,
         });
         self
     }
@@ -1088,6 +1505,8 @@ impl CircuitBuilder {
             n_pos: p,
             n_neg: n,
             waveform: SourceWaveform::Dc(i),
+            ac_mag: 0.0,
+            ac_phase_deg: 0.0,
         });
         self
     }
@@ -1419,23 +1838,42 @@ pub fn parse_netlist(src: &str) -> SimResult<Netlist> {
 /// Like [`parse_netlist`] with explicit hierarchy-expansion budgets (`max_subckt_depth`,
 /// `max_expanded_cards`, `max_expanded_bytes`).
 pub fn parse_netlist_with_limits(src: &str, limits: &ResourceLimits) -> SimResult<Netlist> {
-    parse_source(src, None, limits)
+    parse_source(src, None, limits, &[])
+}
+
+/// Like [`parse_netlist_with_limits`] with pre-registered OpenVAF `.osdi` shared library paths.
+pub fn parse_netlist_with_osdi(
+    src: &str,
+    limits: &ResourceLimits,
+    extra_osdi: &[std::path::PathBuf],
+) -> SimResult<Netlist> {
+    parse_source(src, None, limits, extra_osdi)
 }
 
 /// Reads and parses the deck file at `path`; `.include` / `.lib` names resolve against its directory.
 pub fn parse_netlist_file(path: &std::path::Path, limits: &ResourceLimits) -> SimResult<Netlist> {
+    parse_netlist_file_with_osdi(path, limits, &[])
+}
+
+/// Reads and parses the deck file at `path` with additional OpenVAF `.osdi` libraries pre-loaded.
+pub fn parse_netlist_file_with_osdi(
+    path: &std::path::Path,
+    limits: &ResourceLimits,
+    extra_osdi: &[std::path::PathBuf],
+) -> SimResult<Netlist> {
     let bytes = std::fs::read(path).map_err(|e| SimError::ParseError {
         line: 0,
         message: format!("cannot read `{}`: {e}", path.display()),
     })?;
     let src = crate::include::decode_deck(&bytes)?;
-    parse_source(&src, Some(path), limits)
+    parse_source(&src, Some(path), limits, extra_osdi)
 }
 
 fn parse_source(
     src: &str,
     deck: Option<&std::path::Path>,
     limits: &ResourceLimits,
+    extra_osdi: &[std::path::PathBuf],
 ) -> SimResult<Netlist> {
     let physical = crate::include::expand(src, deck, limits)?;
     let mut sink = DiagSink::new();
@@ -1444,6 +1882,20 @@ fn parse_source(
     let mut in_control_block = false;
     let mut control_start = 0usize;
     let mut control_lines = 0usize;
+    let mut control_osdi_paths: Vec<String> = Vec::new();
+    let mut control_only_pre_osdi = true;
+    let deck_dir = deck.and_then(|p| p.parent());
+    let resolve_osdi = |raw: &str| -> String {
+        let cleaned = raw.trim().trim_matches('"').trim_matches('\'');
+        let p = std::path::Path::new(cleaned);
+        if p.is_absolute() {
+            cleaned.to_string()
+        } else if let Some(dir) = deck_dir {
+            dir.join(p).to_string_lossy().into_owned()
+        } else {
+            cleaned.to_string()
+        }
+    };
 
     for (idx, phys) in physical.iter().enumerate() {
         let line_no = phys.line;
@@ -1476,32 +1928,46 @@ fn parse_source(
             in_control_block = true;
             control_start = line_no;
             control_lines = 0;
+            control_only_pre_osdi = true;
             continue;
         }
         if in_control_block && !lower_head.starts_with(".endc") {
-            // output and run commands are harmless to skip; anything that changes the circuit or the analyses
-            // would make the results differ from what the deck asks for
-            let cmd = lower_head.split_whitespace().next().unwrap_or("");
-            const HARMLESS: &[&str] = &[
-                "run", "write", "wrdata", "print", "plot", "echo", "quit", "exit", "display",
-                "setplot", "rusage", "listing", "show", "showmod", "version", "destroy", "*",
-            ];
-            if !cmd.starts_with('*') && !HARMLESS.contains(&cmd) {
-                sink.fatal(
-                    line_no,
-                    format!("`.control` command `{cmd}` is not supported (control scripts are not executed)"),
-                );
+            // `pre_osdi <path>` loads OpenVAF shared libraries; output/run commands are harmless to skip;
+            // anything else that alters the circuit or analyses is refused.
+            let mut ws = trimmed.split_whitespace();
+            let cmd = ws.next().unwrap_or("").to_ascii_lowercase();
+            if cmd == "pre_osdi" {
+                for tok in ws {
+                    let resolved = resolve_osdi(tok);
+                    if !resolved.is_empty() {
+                        control_osdi_paths.push(resolved);
+                    }
+                }
+            } else {
+                control_only_pre_osdi = false;
+                const HARMLESS: &[&str] = &[
+                    "run", "write", "wrdata", "print", "plot", "echo", "quit", "exit", "display",
+                    "setplot", "rusage", "listing", "show", "showmod", "version", "destroy", "*",
+                ];
+                if !cmd.starts_with('*') && !HARMLESS.contains(&cmd.as_str()) {
+                    sink.fatal(
+                        line_no,
+                        format!("`.control` command `{cmd}` is not supported (control scripts are not executed)"),
+                    );
+                }
             }
         }
         if lower_head.starts_with(".endc") {
             if in_control_block {
-                sink.warn(
-                    control_start,
-                    code::IGNORED_ANALYSIS,
-                    format!(
-                        ".control block ({control_lines} lines) is ignored: scripted commands (alter, run, let, ...) are not executed"
-                    ),
-                );
+                if !(control_only_pre_osdi && !control_osdi_paths.is_empty()) {
+                    sink.warn(
+                        control_start,
+                        code::IGNORED_ANALYSIS,
+                        format!(
+                            ".control block ({control_lines} lines) is ignored: scripted commands (alter, run, let, ...) are not executed"
+                        ),
+                    );
+                }
             } else {
                 sink.warn(
                     line_no,
@@ -1577,8 +2043,72 @@ fn parse_source(
     let mut model_lines: Vec<(usize, String)> = Vec::new();
     let mut global_nodes: FxHashSet<String> = FxHashSet::default();
 
-    // First pass: collect `.param`, `.func`, `.model`, and `.subckt` definitions
+    // Pre-pass 1a: collect top-level `.param` and `.func` definitions (outside `.subckt` bodies)
+    // so `.if` / `.elseif` / `.else` / `.endif` blocks can be evaluated before `.model`/`.subckt`/element parsing.
+    let mut subckt_depth = 0usize;
+    let mut non_param_lines: Vec<(usize, String)> = Vec::with_capacity(logical_lines.len());
     for (line_no, line) in logical_lines {
+        let lower = line.to_ascii_lowercase();
+        let is_card = |kw: &str| {
+            lower.starts_with(kw)
+                && lower[kw.len()..]
+                    .chars()
+                    .next()
+                    .is_none_or(|c| c.is_whitespace())
+        };
+        if is_card(".subckt") {
+            subckt_depth += 1;
+            non_param_lines.push((line_no, line));
+            continue;
+        }
+        if is_card(".ends") {
+            subckt_depth = subckt_depth.saturating_sub(1);
+            non_param_lines.push((line_no, line));
+            continue;
+        }
+        if subckt_depth == 0 {
+            if is_card(".param") {
+                match crate::expr::split_assignments(&line[6..]) {
+                    Ok(defs) => {
+                        for (k, v) in defs {
+                            param_lines.insert(k.clone(), line_no);
+                            param_defs.push((k, v));
+                        }
+                    }
+                    Err(e) => sink.fatal(line_no, format!("`.param`: {e}")),
+                }
+                continue;
+            }
+            if is_card(".func") {
+                match parse_func_card(&line[5..]) {
+                    Ok((name, def)) => {
+                        funcs.insert(name, def);
+                    }
+                    Err(e) => sink.fatal(line_no, format!("`.func`: {e}")),
+                }
+                continue;
+            }
+        }
+        non_param_lines.push((line_no, line));
+    }
+    for (name, reason) in crate::expr::resolve_params(&param_defs, &mut netlist.params, &funcs) {
+        sink.fatal(
+            param_lines.get(&name).copied().unwrap_or(0),
+            format!("`.param {name}` cannot be evaluated: {reason}"),
+        );
+    }
+
+    // Pre-pass 1b: evaluate top-level `.if` / `.elseif` / `.else` / `.endif` conditional blocks
+    // (leaving `.subckt` bodies intact so parametric `.if` inside subcircuits uses instance scope).
+    let top_scope = crate::expr::Scope {
+        globals: &netlist.params,
+        locals: None,
+        funcs: &funcs,
+    };
+    let filtered_lines = filter_conditionals(&non_param_lines, top_scope, true)?;
+
+    // First pass: collect `.model`, `.global`, and `.subckt` definitions from the active branches
+    for (line_no, line) in filtered_lines {
         let lower = line.to_ascii_lowercase();
         let is_card = |kw: &str| {
             lower.starts_with(kw)
@@ -1623,25 +2153,35 @@ fn parse_source(
             }
             continue;
         }
-        if is_card(".param") {
-            match crate::expr::split_assignments(&line[6..]) {
-                Ok(defs) => {
-                    for (k, v) in defs {
-                        param_lines.insert(k.clone(), line_no);
-                        param_defs.push((k, v));
-                    }
+        if is_card(".osdi") || is_card(".pre_osdi") {
+            for tok in line.split_whitespace().skip(1) {
+                let resolved = resolve_osdi(tok);
+                if !resolved.is_empty() {
+                    netlist.osdi_libraries.push(resolved);
                 }
-                Err(e) => sink.fatal(line_no, format!("`.param`: {e}")),
             }
-        } else if is_card(".func") {
-            match parse_func_card(&line[5..]) {
-                Ok((name, def)) => {
-                    funcs.insert(name, def);
-                }
-                Err(e) => sink.fatal(line_no, format!("`.func`: {e}")),
+            continue;
+        }
+        top_lines.push((line_no, line));
+    }
+    for p in control_osdi_paths {
+        netlist.osdi_libraries.push(p);
+    }
+    for p in extra_osdi {
+        netlist
+            .osdi_libraries
+            .push(p.to_string_lossy().into_owned());
+    }
+    // Deduplicate OSDI library paths and inspect exported module names before parsing `.model` cards.
+    let mut osdi_modules: rustc_hash::FxHashSet<String> = rustc_hash::FxHashSet::default();
+    if !netlist.osdi_libraries.is_empty() {
+        let mut seen = rustc_hash::FxHashSet::default();
+        netlist.osdi_libraries.retain(|p| seen.insert(p.clone()));
+        for path in &netlist.osdi_libraries {
+            let lib = crate::osdi::OsdiLoadedLibrary::load(path)?;
+            for desc in lib.descriptors() {
+                osdi_modules.insert(desc.name.to_ascii_lowercase());
             }
-        } else {
-            top_lines.push((line_no, line));
         }
     }
     if let Some((start, name, _)) = open_subckts.first() {
@@ -1649,12 +2189,6 @@ fn parse_source(
             line: *start,
             message: format!("`.subckt {name}` has no matching `.ends`"),
         });
-    }
-    for (name, reason) in crate::expr::resolve_params(&param_defs, &mut netlist.params, &funcs) {
-        sink.fatal(
-            param_lines.get(&name).copied().unwrap_or(0),
-            format!("`.param {name}` cannot be evaluated: {reason}"),
-        );
     }
     for (line_no, line) in model_lines {
         let scope = crate::expr::Scope {
@@ -1666,7 +2200,7 @@ fn parse_source(
             line: line_no,
             message: format!("{e} in `{}`", clip(&line)),
         })?;
-        parse_model_card(line_no, &text, &mut netlist, &mut sink)?;
+        parse_model_card(line_no, &text, &mut netlist, &osdi_modules, &mut sink)?;
     }
 
     // Expand subcircuits (`X...`) with an explicit stack: bounded by `limits`, never by the call stack
@@ -1778,11 +2312,158 @@ fn parse_source(
     Ok(netlist)
 }
 
+/// Evaluates `.if` / `.elseif` / `.else` / `.endif` conditional blocks against `scope`.
+/// When `skip_subckt_bodies` is `true`, lines inside `.subckt ... .ends` are passed through
+/// untouched (if the enclosing top-level branch is active) so parametric `.if` blocks inside
+/// subcircuits are evaluated per instance during subcircuit expansion.
+fn filter_conditionals(
+    lines: &[(usize, String)],
+    scope: crate::expr::Scope<'_>,
+    skip_subckt_bodies: bool,
+) -> SimResult<Vec<(usize, String)>> {
+    struct IfFrame {
+        line: usize,
+        parent_active: bool,
+        any_taken: bool,
+        current_active: bool,
+        seen_else: bool,
+    }
+    let mut stack: Vec<IfFrame> = Vec::new();
+    let mut out: Vec<(usize, String)> = Vec::with_capacity(lines.len());
+    let mut subckt_depth = 0usize;
+
+    for (line_no, line) in lines {
+        let lower = line.to_ascii_lowercase();
+        let is_card = |kw: &str| {
+            lower.starts_with(kw)
+                && lower[kw.len()..]
+                    .chars()
+                    .next()
+                    .is_none_or(|c| c.is_whitespace() || c == '(')
+        };
+        let active = stack.last().is_none_or(|f| f.current_active);
+        if skip_subckt_bodies && is_card(".subckt") {
+            subckt_depth += 1;
+            if active {
+                out.push((*line_no, line.clone()));
+            }
+            continue;
+        }
+        if skip_subckt_bodies && is_card(".ends") {
+            subckt_depth = subckt_depth.saturating_sub(1);
+            if active {
+                out.push((*line_no, line.clone()));
+            }
+            continue;
+        }
+        if skip_subckt_bodies && subckt_depth > 0 {
+            if active {
+                out.push((*line_no, line.clone()));
+            }
+            continue;
+        }
+
+        if is_card(".if") {
+            let cond_str = line[3..].trim();
+            let cond_val = if active {
+                if cond_str.is_empty() {
+                    return Err(SimError::ParseError {
+                        line: *line_no,
+                        message: "`.if` requires a condition expression".to_string(),
+                    });
+                }
+                let v = crate::expr::eval(cond_str, scope).map_err(|e| SimError::ParseError {
+                    line: *line_no,
+                    message: format!("`.if` condition `{cond_str}`: {e}"),
+                })?;
+                v != 0.0
+            } else {
+                false
+            };
+            stack.push(IfFrame {
+                line: *line_no,
+                parent_active: active,
+                any_taken: cond_val,
+                current_active: active && cond_val,
+                seen_else: false,
+            });
+            continue;
+        }
+        if is_card(".elseif") || is_card(".elif") {
+            let kw_len = if is_card(".elseif") { 7 } else { 5 };
+            let Some(frame) = stack.last_mut() else {
+                return Err(SimError::ParseError {
+                    line: *line_no,
+                    message: "`.elseif` without a matching `.if`".to_string(),
+                });
+            };
+            if frame.seen_else {
+                return Err(SimError::ParseError {
+                    line: *line_no,
+                    message: "`.elseif` cannot appear after `.else`".to_string(),
+                });
+            }
+            if frame.parent_active && !frame.any_taken {
+                let cond_str = line[kw_len..].trim();
+                let v = crate::expr::eval(cond_str, scope).map_err(|e| SimError::ParseError {
+                    line: *line_no,
+                    message: format!("`.elseif` condition `{cond_str}`: {e}"),
+                })?;
+                let take = v != 0.0;
+                frame.current_active = take;
+                frame.any_taken = take;
+            } else {
+                frame.current_active = false;
+            }
+            continue;
+        }
+        if is_card(".else") {
+            let Some(frame) = stack.last_mut() else {
+                return Err(SimError::ParseError {
+                    line: *line_no,
+                    message: "`.else` without a matching `.if`".to_string(),
+                });
+            };
+            if frame.seen_else {
+                return Err(SimError::ParseError {
+                    line: *line_no,
+                    message: "duplicate `.else` inside `.if` block".to_string(),
+                });
+            }
+            frame.seen_else = true;
+            frame.current_active = frame.parent_active && !frame.any_taken;
+            if frame.current_active {
+                frame.any_taken = true;
+            }
+            continue;
+        }
+        if is_card(".endif") {
+            if stack.pop().is_none() {
+                return Err(SimError::ParseError {
+                    line: *line_no,
+                    message: "`.endif` without a matching `.if`".to_string(),
+                });
+            }
+            continue;
+        }
+        if active {
+            out.push((*line_no, line.clone()));
+        }
+    }
+    if let Some(open) = stack.first() {
+        return Err(SimError::ParseError {
+            line: open.line,
+            message: "`.if` block has no matching `.endif`".to_string(),
+        });
+    }
+    Ok(out)
+}
+
 /// One level of the explicit hierarchy stack used by [`expand_subcircuits`].
 struct ExpandFrame<'a> {
     /// Lower-case subcircuit name (empty for the top level).
     name: &'a str,
-    lines: &'a [(usize, String)],
+    lines: std::borrow::Cow<'a, [(usize, String)]>,
     next: usize,
     prefix: String,
     port_map: FxHashMap<String, String>,
@@ -1827,7 +2508,7 @@ fn expand_subcircuits(
     let mut active: FxHashSet<&str> = FxHashSet::default();
     let mut stack: Vec<ExpandFrame> = vec![ExpandFrame {
         name: "",
-        lines: top_lines,
+        lines: std::borrow::Cow::Borrowed(top_lines),
         next: 0,
         prefix: String::new(),
         port_map: FxHashMap::default(),
@@ -1835,13 +2516,14 @@ fn expand_subcircuits(
     }];
 
     while let Some(frame) = stack.last_mut() {
-        let lines: &[(usize, String)] = frame.lines;
-        let Some((line_no, raw_line)) = lines.get(frame.next) else {
+        let Some((line_no, raw_line)) = frame.lines.get(frame.next).cloned() else {
             if let Some(done) = stack.pop() {
                 active.remove(done.name);
             }
             continue;
         };
+        let line_no = &line_no;
+        let raw_line = &raw_line;
         frame.next += 1;
         cards += 1;
         if cards > limits.max_expanded_cards {
@@ -1966,9 +2648,27 @@ fn expand_subcircuits(
                 ));
             }
             active.insert(sub_key.as_str());
+            let has_if = sub.lines.iter().any(|(_, l)| {
+                let lw = l.to_ascii_lowercase();
+                lw.starts_with(".if")
+                    && lw[3..]
+                        .chars()
+                        .next()
+                        .is_none_or(|c| c.is_whitespace() || c == '(')
+            });
+            let child_lines = if has_if {
+                let c_scope = crate::expr::Scope {
+                    globals,
+                    locals: Some(&locals),
+                    funcs,
+                };
+                std::borrow::Cow::Owned(filter_conditionals(&sub.lines, c_scope, false)?)
+            } else {
+                std::borrow::Cow::Borrowed(sub.lines.as_slice())
+            };
             stack.push(ExpandFrame {
                 name: sub_key.as_str(),
-                lines: sub.lines.as_slice(),
+                lines: child_lines,
                 next: 0,
                 prefix: new_prefix,
                 port_map: child_map,
@@ -2093,9 +2793,10 @@ fn rewrite_subckt_line(line: &str, prefix: &str, port_map: &FxHashMap<String, St
     let (nodes, refs): (&[usize], &[usize]) = match (lead, poly) {
         (_, Some((_, 4))) => (&[1, 2, 4, 5], &[]),
         (_, Some(_)) => (&[1, 2, 5, 6], &[]),
-        (b'R' | b'C' | b'L' | b'V' | b'I' | b'D', _) => (&[1, 2], &[]),
-        (b'G' | b'E' | b'M', _) => (&[1, 2, 3, 4], &[]),
-        (b'F' | b'H', _) => (&[1, 2], &[3]),
+        (b'R' | b'C' | b'L' | b'V' | b'I' | b'D' | b'B', _) => (&[1, 2], &[]),
+        (b'J' | b'Z' | b'Q', _) => (&[1, 2, 3], &[]),
+        (b'G' | b'E' | b'M' | b'S' | b'T' | b'O', _) => (&[1, 2, 3, 4], &[]),
+        (b'F' | b'H' | b'W', _) => (&[1, 2], &[3]),
         (b'K', _) => (&[], &[1, 2]),
         _ => return line.to_string(),
     };
@@ -2178,6 +2879,7 @@ fn parse_model_card(
     line_no: usize,
     line: &str,
     netlist: &mut Netlist,
+    osdi_modules: &rustc_hash::FxHashSet<String>,
     sink: &mut DiagSink,
 ) -> SimResult<()> {
     let normalized = line.replace('(', " ( ").replace(')', " ) ");
@@ -2253,9 +2955,18 @@ fn parse_model_card(
         model.kp = kp.unwrap_or(model.kp);
         model.gamma = gamma.unwrap_or(model.gamma);
         model.phi = phi.unwrap_or(model.phi);
+        let is_bsim1 = model.level == 4;
         model.process = MosProcess {
-            tox: kv.get("tox").copied().filter(|&v| v > 0.0),
-            uo: kv.get("uo").or_else(|| kv.get("u0")).copied(),
+            tox: if is_bsim1 {
+                None
+            } else {
+                kv.get("tox").copied().filter(|&v| v > 0.0)
+            },
+            uo: if is_bsim1 {
+                None
+            } else {
+                kv.get("uo").or_else(|| kv.get("u0")).copied()
+            },
             nsub: kv.get("nsub").copied().filter(|&v| v > 0.0),
             nss: kv.get("nss").copied(),
             tpg: kv.get("tpg").copied(),
@@ -2264,6 +2975,267 @@ fn parse_model_card(
             gamma_given: gamma.is_some(),
             phi_given: phi.is_some(),
         };
+        if matches!(model.level, 2 | 3 | 4 | 6) {
+            let mut adv = crate::mos_models::MosAdvModelParams::default();
+            if let Some(&v) = kv.get("ucrit") {
+                adv.ucrit = v;
+            }
+            if let Some(&v) = kv.get("uexp") {
+                adv.uexp = v;
+            }
+            if let Some(&v) = kv.get("utra") {
+                adv.utra = v;
+            }
+            if let Some(&v) = kv.get("vmax") {
+                adv.vmax = v;
+            }
+            if let Some(&v) = kv.get("neff") {
+                adv.neff = v;
+            }
+            if let Some(&v) = kv.get("xj") {
+                adv.xj = v;
+            }
+            if let Some(&v) = kv.get("delta") {
+                adv.delta = v;
+            }
+            if let Some(&v) = kv.get("nfs") {
+                adv.nfs = v;
+            }
+            if let Some(&v) = kv.get("theta") {
+                adv.theta = v;
+            }
+            if let Some(&v) = kv.get("eta") {
+                adv.eta = v;
+            }
+            if let Some(&v) = kv.get("kappa") {
+                adv.kappa = v;
+            }
+            if let Some(&v) = kv.get("wd") {
+                adv.wd = v;
+            }
+            adv.lambda_given = kv.contains_key("lambda");
+
+            // BSIM1 (LEVEL=4) parameters
+            if let Some(&v) = kv.get("vfb") {
+                adv.vfb = v;
+            }
+            if let Some(&v) = kv.get("lvfb") {
+                adv.lvfb = v;
+            }
+            if let Some(&v) = kv.get("wvfb") {
+                adv.wvfb = v;
+            }
+            if let Some(&v) = kv.get("lphi") {
+                adv.lphi = v;
+            }
+            if let Some(&v) = kv.get("wphi") {
+                adv.wphi = v;
+            }
+            if let Some(&v) = kv.get("k1") {
+                adv.k1 = v;
+            }
+            if let Some(&v) = kv.get("lk1") {
+                adv.lk1 = v;
+            }
+            if let Some(&v) = kv.get("wk1") {
+                adv.wk1 = v;
+            }
+            if let Some(&v) = kv.get("k2") {
+                adv.k2 = v;
+            }
+            if let Some(&v) = kv.get("lk2") {
+                adv.lk2 = v;
+            }
+            if let Some(&v) = kv.get("wk2") {
+                adv.wk2 = v;
+            }
+            if let Some(&v) = kv.get("leta") {
+                adv.leta = v;
+            }
+            if let Some(&v) = kv.get("weta") {
+                adv.weta = v;
+            }
+            if let Some(&v) = kv.get("x2e") {
+                adv.x2e = v;
+            }
+            if let Some(&v) = kv.get("lx2e") {
+                adv.lx2e = v;
+            }
+            if let Some(&v) = kv.get("wx2e") {
+                adv.wx2e = v;
+            }
+            if let Some(&v) = kv.get("x3e") {
+                adv.x3e = v;
+            }
+            if let Some(&v) = kv.get("lx3e") {
+                adv.lx3e = v;
+            }
+            if let Some(&v) = kv.get("wx3e") {
+                adv.wx3e = v;
+            }
+            if let Some(&v) = kv.get("muz") {
+                adv.muz = v;
+                if !kv.contains_key("mus") {
+                    adv.mus = v;
+                }
+            }
+            if let Some(&v) = kv.get("mus") {
+                adv.mus = v;
+            }
+            if let Some(&v) = kv.get("lmus") {
+                adv.lmus = v;
+            }
+            if let Some(&v) = kv.get("wmus") {
+                adv.wmus = v;
+            }
+            if let Some(&v) = kv.get("x2mz").or_else(|| kv.get("x2m")) {
+                adv.x2mz = v;
+            }
+            if let Some(&v) = kv.get("lx2mz").or_else(|| kv.get("lx2m")) {
+                adv.lx2mz = v;
+            }
+            if let Some(&v) = kv.get("wx2mz").or_else(|| kv.get("wx2m")) {
+                adv.wx2mz = v;
+            }
+            if let Some(&v) = kv.get("x2ms") {
+                adv.x2ms = v;
+            }
+            if let Some(&v) = kv.get("lx2ms") {
+                adv.lx2ms = v;
+            }
+            if let Some(&v) = kv.get("wx2ms") {
+                adv.wx2ms = v;
+            }
+            if let Some(&v) = kv.get("x3ms") {
+                adv.x3ms = v;
+            }
+            if let Some(&v) = kv.get("lx3ms") {
+                adv.lx3ms = v;
+            }
+            if let Some(&v) = kv.get("wx3ms") {
+                adv.wx3ms = v;
+            }
+            if is_bsim1 {
+                if let Some(&v) = kv.get("u0").or_else(|| kv.get("uo")) {
+                    adv.u0_bsim = v;
+                }
+                if let Some(&v) = kv.get("tox") {
+                    adv.tox_bsim_um = v;
+                }
+            }
+            if let Some(&v) = kv.get("lu0") {
+                adv.lu0 = v;
+            }
+            if let Some(&v) = kv.get("wu0") {
+                adv.wu0 = v;
+            }
+            if let Some(&v) = kv.get("x2u0") {
+                adv.x2u0 = v;
+            }
+            if let Some(&v) = kv.get("lx2u0") {
+                adv.lx2u0 = v;
+            }
+            if let Some(&v) = kv.get("wx2u0") {
+                adv.wx2u0 = v;
+            }
+            if let Some(&v) = kv.get("u1") {
+                adv.u1_bsim = v;
+            }
+            if let Some(&v) = kv.get("lu1") {
+                adv.lu1 = v;
+            }
+            if let Some(&v) = kv.get("wu1") {
+                adv.wu1 = v;
+            }
+            if let Some(&v) = kv.get("x2u1") {
+                adv.x2u1 = v;
+            }
+            if let Some(&v) = kv.get("lx2u1") {
+                adv.lx2u1 = v;
+            }
+            if let Some(&v) = kv.get("wx2u1") {
+                adv.wx2u1 = v;
+            }
+            if let Some(&v) = kv.get("x3u1") {
+                adv.x3u1 = v;
+            }
+            if let Some(&v) = kv.get("lx3u1") {
+                adv.lx3u1 = v;
+            }
+            if let Some(&v) = kv.get("wx3u1") {
+                adv.wx3u1 = v;
+            }
+            if let Some(&v) = kv.get("dl") {
+                adv.dl_um = v;
+            }
+            if let Some(&v) = kv.get("dw") {
+                adv.dw_um = v;
+            }
+            if let Some(&v) = kv.get("vdd") {
+                adv.vdd = v;
+            }
+            if let Some(&v) = kv.get("n0") {
+                adv.n0 = v;
+            }
+            if let Some(&v) = kv.get("ln0") {
+                adv.ln0 = v;
+            }
+            if let Some(&v) = kv.get("wn0") {
+                adv.wn0 = v;
+            }
+            if let Some(&v) = kv.get("nb") {
+                adv.nb = v;
+            }
+            if let Some(&v) = kv.get("lnb") {
+                adv.lnb = v;
+            }
+            if let Some(&v) = kv.get("wnb") {
+                adv.wnb = v;
+            }
+            if let Some(&v) = kv.get("nd") {
+                adv.nd = v;
+            }
+            if let Some(&v) = kv.get("lnd") {
+                adv.lnd = v;
+            }
+            if let Some(&v) = kv.get("wnd") {
+                adv.wnd = v;
+            }
+
+            // MOS6 (LEVEL=6) parameters
+            if let Some(&v) = kv.get("kv") {
+                adv.kv = v;
+            }
+            if let Some(&v) = kv.get("nv") {
+                adv.nv = v;
+            }
+            if let Some(&v) = kv.get("kc") {
+                adv.kc = v;
+            }
+            if let Some(&v) = kv.get("nc") {
+                adv.nc = v;
+            }
+            if let Some(&v) = kv.get("nvth") {
+                adv.nvth = v;
+            }
+            if let Some(&v) = kv.get("ps") {
+                adv.ps = v;
+            }
+            if let Some(&v) = kv.get("gamma1") {
+                adv.gamma1 = v;
+            }
+            if let Some(&v) = kv.get("sigma") {
+                adv.sigma = v;
+            }
+            if let Some(&v) = kv.get("lambda0") {
+                adv.lambda0 = v;
+            }
+            if let Some(&v) = kv.get("lambda1") {
+                adv.lambda1 = v;
+            }
+
+            model.adv = Some(Box::new(adv));
+        }
         model.parasitics = MosParasitics {
             ld: kv.get("ld").copied(),
             rd: kv.get("rd").copied(),
@@ -2326,17 +3298,247 @@ fn parse_model_card(
                 defw: g("defw", 10e-6),
             },
         );
-    } else if [
-        "NPN", "PNP", "NJF", "PJF", "NMF", "PMF", "SW", "CSW", "L", "URC", "LTRA", "VDMOS", "TXL",
-        "CPL",
-    ]
-    .contains(&mtype.as_str())
-    {
+    } else if mtype == "NPN" || mtype == "PNP" {
+        let mut model = BjtModelParams {
+            name: toks[1].to_string(),
+            bjt_type: if mtype == "PNP" {
+                BjtType::Pnp
+            } else {
+                BjtType::Npn
+            },
+            ..Default::default()
+        };
+        if let Some(&v) = kv.get("is") {
+            model.is = v;
+        }
+        if let Some(&v) = kv.get("bf") {
+            model.bf = v;
+        }
+        if let Some(&v) = kv.get("br") {
+            model.br = v;
+        }
+        if let Some(&v) = kv.get("nf") {
+            model.nf = v;
+        }
+        if let Some(&v) = kv.get("nr") {
+            model.nr = v;
+        }
+        model.vaf = kv
+            .get("vaf")
+            .or_else(|| kv.get("va"))
+            .copied()
+            .filter(|&v| v > 0.0);
+        model.var = kv.get("var").copied().filter(|&v| v > 0.0);
+        model.ikf = kv
+            .get("ikf")
+            .or_else(|| kv.get("ik"))
+            .copied()
+            .filter(|&v| v > 0.0);
+        model.ikr = kv.get("ikr").copied().filter(|&v| v > 0.0);
+        if let Some(&v) = kv.get("ise") {
+            model.ise = v;
+        }
+        if let Some(&v) = kv.get("ne") {
+            model.ne = v;
+        }
+        if let Some(&v) = kv.get("isc") {
+            model.isc = v;
+        }
+        if let Some(&v) = kv.get("nc") {
+            model.nc = v;
+        }
+        if let Some(&v) = kv.get("rb") {
+            model.rb = v;
+        }
+        if let Some(&v) = kv.get("rc") {
+            model.rc = v;
+        }
+        if let Some(&v) = kv.get("re") {
+            model.re = v;
+        }
+        if let Some(&v) = kv.get("cje") {
+            model.cje = v;
+        }
+        if let Some(&v) = kv.get("vje") {
+            model.vje = v;
+        }
+        if let Some(&v) = kv.get("mje") {
+            model.mje = v;
+        }
+        if let Some(&v) = kv.get("cjc") {
+            model.cjc = v;
+        }
+        if let Some(&v) = kv.get("vjc") {
+            model.vjc = v;
+        }
+        if let Some(&v) = kv.get("mjc") {
+            model.mjc = v;
+        }
+        if let Some(&v) = kv.get("fc") {
+            model.fc = v;
+        }
+        if let Some(&v) = kv.get("tf") {
+            model.tf = v;
+        }
+        if let Some(&v) = kv.get("tr") {
+            model.tr = v;
+        }
+        model.eg = kv.get("eg").copied();
+        model.xti = kv.get("xti").copied();
+        model.tnom = kv.get("tnom").copied();
+        audit_model_params(toks[1], &mtype, &pairs, &netlist.params, line_no, sink);
+        netlist.bjt_models.insert(mname, model);
+    } else if mtype == "NJF" || mtype == "PJF" {
+        let mut model = JfetModelParams {
+            name: toks[1].to_string(),
+            is_p: mtype == "PJF",
+            ..Default::default()
+        };
+        if let Some(&v) = kv.get("vto").or_else(|| kv.get("vt0")) {
+            model.vto = v;
+        }
+        if let Some(&v) = kv.get("beta") {
+            model.beta = v;
+        }
+        if let Some(&v) = kv.get("lambda") {
+            model.lambda = v;
+        }
+        if let Some(&v) = kv.get("rd") {
+            model.rd = v;
+        }
+        if let Some(&v) = kv.get("rs") {
+            model.rs = v;
+        }
+        if let Some(&v) = kv.get("is") {
+            model.is = v;
+        }
+        if let Some(&v) = kv.get("cgs") {
+            model.cgs = v;
+        }
+        if let Some(&v) = kv.get("cgd") {
+            model.cgd = v;
+        }
+        if let Some(&v) = kv.get("pb") {
+            model.pb = v;
+        }
+        if let Some(&v) = kv.get("fc") {
+            model.fc = v;
+        }
+        model.tnom = kv.get("tnom").copied();
+        audit_model_params(toks[1], &mtype, &pairs, &netlist.params, line_no, sink);
+        netlist.jfet_models.insert(mname, model);
+    } else if mtype == "NMF" || mtype == "PMF" {
+        let mut model = MesfetModelParams {
+            name: toks[1].to_string(),
+            is_p: mtype == "PMF",
+            ..Default::default()
+        };
+        if let Some(&v) = kv.get("vto").or_else(|| kv.get("vt0")) {
+            model.vto = v;
+        }
+        if let Some(&v) = kv.get("beta") {
+            model.beta = v;
+        }
+        if let Some(&v) = kv.get("b") {
+            model.b = v;
+        }
+        if let Some(&v) = kv.get("alpha") {
+            model.alpha = v;
+        }
+        if let Some(&v) = kv.get("lambda") {
+            model.lambda = v;
+        }
+        if let Some(&v) = kv.get("rd") {
+            model.rd = v;
+        }
+        if let Some(&v) = kv.get("rs") {
+            model.rs = v;
+        }
+        if let Some(&v) = kv.get("is") {
+            model.is = v;
+        }
+        if let Some(&v) = kv.get("cgs") {
+            model.cgs = v;
+        }
+        if let Some(&v) = kv.get("cgd") {
+            model.cgd = v;
+        }
+        if let Some(&v) = kv.get("pb") {
+            model.pb = v;
+        }
+        if let Some(&v) = kv.get("fc") {
+            model.fc = v;
+        }
+        model.tnom = kv.get("tnom").copied();
+        audit_model_params(toks[1], &mtype, &pairs, &netlist.params, line_no, sink);
+        netlist.mesfet_models.insert(mname, model);
+    } else if mtype == "SW" || mtype == "CSW" {
+        let is_current = mtype == "CSW";
+        let mut model = SwitchModelParams {
+            name: toks[1].to_string(),
+            is_current,
+            ..Default::default()
+        };
+        if is_current {
+            if let Some(&v) = kv.get("it") {
+                model.threshold = v;
+            }
+            if let Some(&v) = kv.get("ih") {
+                model.hysteresis = v;
+            }
+        } else {
+            if let Some(&v) = kv.get("vt") {
+                model.threshold = v;
+            }
+            if let Some(&v) = kv.get("vh") {
+                model.hysteresis = v;
+            }
+        }
+        if let Some(&v) = kv.get("ron") {
+            model.ron = v;
+        }
+        if let Some(&v) = kv.get("roff") {
+            model.roff = v;
+        }
+        audit_model_params(toks[1], &mtype, &pairs, &netlist.params, line_no, sink);
+        netlist.switch_models.insert(mname, model);
+    } else if mtype == "LTRA" {
+        let mut model = LtraModelParams {
+            name: toks[1].to_string(),
+            ..Default::default()
+        };
+        if let Some(&v) = kv.get("r") {
+            model.r = v;
+        }
+        if let Some(&v) = kv.get("l") {
+            model.l = v;
+        }
+        if let Some(&v) = kv.get("c") {
+            model.c = v;
+        }
+        if let Some(&v) = kv.get("g") {
+            model.g = v;
+        }
+        if let Some(&v) = kv.get("len") {
+            model.len = v;
+        }
+        audit_model_params(toks[1], "LTRA", &pairs, &netlist.params, line_no, sink);
+        netlist.ltra_models.insert(mname, model);
+    } else if osdi_modules.contains(&mtype.to_ascii_lowercase()) {
+        netlist.osdi_models.insert(
+            mname,
+            OsdiModelCard {
+                name: toks[1].to_string(),
+                module_name: toks[2].to_string(),
+                params: kv,
+            },
+        );
+    } else if ["L", "URC", "VDMOS", "TXL", "CPL"].contains(&mtype.as_str()) {
         sink.warn(
             line_no,
             code::IGNORED_DIRECTIVE,
             format!(
-                "`.model {} {}`: model type `{}` is not supported (only D, NMOS, PMOS, R and C are); the card was ignored",
+                "`.model {} {}`: model type `{}` is not supported; the card was ignored",
                 toks[1], toks[2], toks[2]
             ),
         );
@@ -2396,7 +3598,7 @@ fn parse_source_spec(
     params: &FxHashMap<String, f64>,
     line: usize,
     sink: &mut DiagSink,
-) -> (SourceWaveform, Vec<(&'static str, String)>) {
+) -> (SourceWaveform, f64, f64, Vec<(&'static str, String)>) {
     let toks = source_tokens(spec);
     let mut issues: Vec<(&'static str, String)> = Vec::new();
     let num = |t: &str| parse_spice_number(t, params);
@@ -2407,6 +3609,8 @@ fn parse_source_spec(
     }
     let mut explicit_dc: Option<f64> = None;
     let mut leading: Option<f64> = None;
+    let mut ac_mag: f64 = 0.0;
+    let mut ac_phase_deg: f64 = 0.0;
     let mut func: Option<(String, Vec<f64>)> = None;
     let mut repeat: Option<f64> = None;
     let mut delay: Option<f64> = None;
@@ -2460,8 +3664,29 @@ fn parse_source_spec(
             i += 1;
             continue;
         }
-        if lower == "ac" || lower == "distof1" || lower == "distof2" {
-            // small-signal attributes: magnitude and optional phase (no AC analysis exists to use them)
+        if lower == "ac" {
+            // Small-signal AC excitation: `AC [<mag> [<phase_deg>]]` (bare `AC` defaults to mag=1, phase=0)
+            i += 1;
+            if let Some(m) = toks.get(i).and_then(|t| num(t)) {
+                ac_mag = m;
+                i += 1;
+                if let Some(ph) = toks.get(i).and_then(|t| num(t)) {
+                    ac_phase_deg = ph;
+                    i += 1;
+                }
+            } else {
+                ac_mag = 1.0;
+            }
+            continue;
+        }
+        if let Some(v) = lower.strip_prefix("ac=") {
+            if let Some(m) = num(v) {
+                ac_mag = m;
+            }
+            i += 1;
+            continue;
+        }
+        if lower == "distof1" || lower == "distof2" {
             i += 1;
             for _ in 0..2 {
                 if toks.get(i).and_then(|t| num(t)).is_some() {
@@ -2546,7 +3771,12 @@ fn parse_source_spec(
 
     let dc = explicit_dc.or(leading);
     let Some((fname, a)) = func else {
-        return (SourceWaveform::Dc(dc.unwrap_or(0.0)), issues);
+        return (
+            SourceWaveform::Dc(dc.unwrap_or(0.0)),
+            ac_mag,
+            ac_phase_deg,
+            issues,
+        );
     };
     let upper = fname.to_ascii_uppercase();
     let arg = |k: usize| a.get(k).copied();
@@ -2686,7 +3916,7 @@ fn parse_source_spec(
         | SourceWaveform::Sffm { dc_val, .. } => *dc_val = dc_value,
         SourceWaveform::Dc(_) => {}
     }
-    (w, issues)
+    (w, ac_mag, ac_phase_deg, issues)
 }
 
 /// Splits the fields of a `.ic` card into `(node, value)` pairs of `v(node)=value` assignments, accepting blanks
@@ -2823,6 +4053,153 @@ fn parse_statement(
                     tstart,
                     tmax,
                     uic,
+                });
+            }
+            "ac" => {
+                // `.ac <dec|oct|lin> <npts> <fstart> <fstop>`
+                if toks.len() < 5 {
+                    return Err(SimError::ParseError {
+                        line: line_no,
+                        message: ".ac requires `<dec|oct|lin> <points> <fstart> <fstop>`"
+                            .to_string(),
+                    });
+                }
+                let sweep = match toks[1].to_ascii_lowercase().as_str() {
+                    "dec" => AcSweepType::Dec,
+                    "oct" => AcSweepType::Oct,
+                    "lin" => AcSweepType::Lin,
+                    other => {
+                        return Err(SimError::ParseError {
+                            line: line_no,
+                            message: format!(
+                                ".ac: unknown sweep type `{other}` (expected dec, oct, or lin)"
+                            ),
+                        });
+                    }
+                };
+                let pts_f = parse_spice_number(toks[2], &netlist.params).ok_or_else(|| {
+                    SimError::ParseError {
+                        line: line_no,
+                        message: format!(".ac: invalid point count `{}`", toks[2]),
+                    }
+                })?;
+                let fstart = parse_spice_number(toks[3], &netlist.params).ok_or_else(|| {
+                    SimError::ParseError {
+                        line: line_no,
+                        message: format!(".ac: invalid fstart `{}`", toks[3]),
+                    }
+                })?;
+                let fstop = parse_spice_number(toks[4], &netlist.params).ok_or_else(|| {
+                    SimError::ParseError {
+                        line: line_no,
+                        message: format!(".ac: invalid fstop `{}`", toks[4]),
+                    }
+                })?;
+                if pts_f < 1.0 || !pts_f.is_finite() {
+                    return Err(SimError::ParseError {
+                        line: line_no,
+                        message: format!(".ac: point count `{pts_f}` must be >= 1"),
+                    });
+                }
+                netlist.analyses.push(AnalysisCmd::Ac {
+                    sweep,
+                    points: pts_f.round() as usize,
+                    fstart,
+                    fstop,
+                });
+            }
+            "noise" => {
+                // `.noise v(<out>[,<ref>]) <input_src> <dec|oct|lin> <points> <fstart> <fstop> [<pts_per_summary>]`
+                if toks.len() < 7 {
+                    return Err(SimError::ParseError {
+                        line: line_no,
+                        message: ".noise requires `v(<out>[,<ref>]) <src> <dec|oct|lin> <points> <fstart> <fstop>`".to_string(),
+                    });
+                }
+                // Reconstruct `v(a, b)` even if split across spaces/commas
+                let mut rest_idx = 1usize;
+                let mut out_spec = toks[rest_idx].to_string();
+                rest_idx += 1;
+                while out_spec.contains('(') && !out_spec.contains(')') && rest_idx < toks.len() {
+                    out_spec.push_str(toks[rest_idx]);
+                    rest_idx += 1;
+                }
+                if toks.len() < rest_idx + 5 {
+                    return Err(SimError::ParseError {
+                        line: line_no,
+                        message: ".noise requires `<src> <dec|oct|lin> <points> <fstart> <fstop>` after output specification".to_string(),
+                    });
+                }
+                let out_lower = out_spec.to_ascii_lowercase();
+                let inner = out_lower
+                    .strip_prefix("v(")
+                    .and_then(|s| s.strip_suffix(')'))
+                    .ok_or_else(|| SimError::ParseError {
+                        line: line_no,
+                        message: format!(
+                            ".noise: output `{out_spec}` must be `v(<node>)` or `v(<n+>,<n->)`"
+                        ),
+                    })?;
+                let mut parts = inner.split(',').map(str::trim).filter(|s| !s.is_empty());
+                let pos_name = parts.next().ok_or_else(|| SimError::ParseError {
+                    line: line_no,
+                    message: format!(".noise: missing output node in `{out_spec}`"),
+                })?;
+                let neg_name = parts.next().unwrap_or("0");
+                let out_pos = netlist.intern_node(pos_name);
+                let out_neg = netlist.intern_node(neg_name);
+                let input_src = toks[rest_idx].to_string();
+                let sweep = match toks[rest_idx + 1].to_ascii_lowercase().as_str() {
+                    "dec" => AcSweepType::Dec,
+                    "oct" => AcSweepType::Oct,
+                    "lin" => AcSweepType::Lin,
+                    other => {
+                        return Err(SimError::ParseError {
+                            line: line_no,
+                            message: format!(
+                                ".noise: unknown sweep type `{other}` (expected dec, oct, or lin)"
+                            ),
+                        });
+                    }
+                };
+                let pts_f =
+                    parse_spice_number(toks[rest_idx + 2], &netlist.params).ok_or_else(|| {
+                        SimError::ParseError {
+                            line: line_no,
+                            message: format!(
+                                ".noise: invalid point count `{}`",
+                                toks[rest_idx + 2]
+                            ),
+                        }
+                    })?;
+                let fstart =
+                    parse_spice_number(toks[rest_idx + 3], &netlist.params).ok_or_else(|| {
+                        SimError::ParseError {
+                            line: line_no,
+                            message: format!(".noise: invalid fstart `{}`", toks[rest_idx + 3]),
+                        }
+                    })?;
+                let fstop =
+                    parse_spice_number(toks[rest_idx + 4], &netlist.params).ok_or_else(|| {
+                        SimError::ParseError {
+                            line: line_no,
+                            message: format!(".noise: invalid fstop `{}`", toks[rest_idx + 4]),
+                        }
+                    })?;
+                if pts_f < 1.0 || !pts_f.is_finite() {
+                    return Err(SimError::ParseError {
+                        line: line_no,
+                        message: format!(".noise: point count `{pts_f}` must be >= 1"),
+                    });
+                }
+                netlist.analyses.push(AnalysisCmd::Noise {
+                    out_pos,
+                    out_neg,
+                    input_src,
+                    sweep,
+                    points: pts_f.round() as usize,
+                    fstart,
+                    fstop,
                 });
             }
             "temp" => {
@@ -3273,7 +4650,7 @@ fn parse_statement(
             }
             let n_pos = netlist.intern_node(toks[1]);
             let n_neg = netlist.intern_node(toks[2]);
-            let (waveform, issues) =
+            let (waveform, ac_mag, ac_phase_deg, issues) =
                 parse_source_spec(first, &toks[3..].join(" "), &netlist.params, line_no, sink);
             audit_nodes(first, &toks[1..3], line_no, sink);
             for (c, msg) in issues {
@@ -3288,6 +4665,8 @@ fn parse_statement(
                 n_pos,
                 n_neg,
                 waveform,
+                ac_mag,
+                ac_phase_deg,
             });
         }
         b'I' => {
@@ -3299,7 +4678,7 @@ fn parse_statement(
             }
             let n_pos = netlist.intern_node(toks[1]);
             let n_neg = netlist.intern_node(toks[2]);
-            let (waveform, issues) =
+            let (waveform, ac_mag, ac_phase_deg, issues) =
                 parse_source_spec(first, &toks[3..].join(" "), &netlist.params, line_no, sink);
             audit_nodes(first, &toks[1..3], line_no, sink);
             for (c, msg) in issues {
@@ -3314,6 +4693,8 @@ fn parse_statement(
                 n_pos,
                 n_neg,
                 waveform,
+                ac_mag,
+                ac_phase_deg,
             });
         }
         b'D' => {
@@ -3377,6 +4758,24 @@ fn parse_statement(
             let n_bulk = netlist.intern_node(toks[4]);
             let model = toks[5].to_ascii_lowercase();
             audit_nodes(first, &toks[1..5], line_no, sink);
+            if netlist.osdi_models.contains_key(&model) {
+                let kv = extract_key_values(&toks[6..].join(" "), &netlist.params);
+                let mult = instance_multiplier(&kv, first, line_no, sink);
+                let mut params = kv.clone();
+                params.remove("m");
+                params.remove("temp");
+                params.remove("dtemp");
+                netlist.osdi_devices.push(OsdiDeviceInstance {
+                    name: first.to_string(),
+                    nodes: vec![n_drain, n_gate, n_source, n_bulk],
+                    model,
+                    params,
+                    m: mult,
+                    temp: kv.get("temp").copied(),
+                    dtemp: kv.get("dtemp").copied(),
+                });
+                return Ok(());
+            }
             if toks[5].contains('=') {
                 sink.fatal(
                     line_no,
@@ -3439,6 +4838,434 @@ fn parse_statement(
                     nrd: kv.get("nrd").copied(),
                     nrs: kv.get("nrs").copied(),
                 },
+            });
+        }
+        b'Q' => {
+            if toks.len() < 5 {
+                return Err(SimError::ParseError {
+                    line: line_no,
+                    message: "BJT requires `Q<name> <nc> <nb> <ne> [<ns>] <model>`".to_string(),
+                });
+            }
+            let n_collector = netlist.intern_node(toks[1]);
+            let n_base = netlist.intern_node(toks[2]);
+            let n_emitter = netlist.intern_node(toks[3]);
+            // Disambiguate 3-terminal vs 4-terminal (substrate) BJT using defined `.model` names.
+            let t4_key = toks[4].to_ascii_lowercase();
+            let (n_substrate, model_idx) = if netlist.bjt_models.contains_key(&t4_key) {
+                (None, 4usize)
+            } else if toks.len() >= 6
+                && netlist
+                    .bjt_models
+                    .contains_key(&toks[5].to_ascii_lowercase())
+            {
+                (Some(netlist.intern_node(toks[4])), 5usize)
+            } else {
+                (None, 4usize)
+            };
+            audit_nodes(first, &toks[1..model_idx], line_no, sink);
+            let model = toks[model_idx].to_ascii_lowercase();
+            if !netlist.bjt_models.contains_key(&model) {
+                report_undefined_model(
+                    first,
+                    toks[model_idx],
+                    "BJT",
+                    netlist.mosfet_models.contains_key(&model)
+                        || netlist.diode_models.contains_key(&model),
+                    "non-BJT",
+                    line_no,
+                    sink,
+                );
+                netlist
+                    .bjt_models
+                    .entry(model.clone())
+                    .or_insert_with(|| BjtModelParams {
+                        name: toks[model_idx].to_string(),
+                        ..Default::default()
+                    });
+            }
+            let tail = &toks[model_idx + 1..];
+            audit_element_tail(Elem::Q, first, tail, &netlist.params, line_no, sink);
+            let kv = extract_key_values(&tail.join(" "), &netlist.params);
+            let pos_area = tail
+                .first()
+                .filter(|t| !t.contains('='))
+                .and_then(|t| parse_spice_number(t, &netlist.params));
+            let area = kv.get("area").copied().or(pos_area).unwrap_or(1.0)
+                * instance_multiplier(&kv, first, line_no, sink);
+            netlist.bjts.push(BjtInstance {
+                name: first.to_string(),
+                n_collector,
+                n_base,
+                n_emitter,
+                n_substrate,
+                model,
+                area,
+                temp: kv.get("temp").copied(),
+                dtemp: kv.get("dtemp").copied(),
+            });
+        }
+        b'J' => {
+            if toks.len() < 5 {
+                return Err(SimError::ParseError {
+                    line: line_no,
+                    message: "JFET requires `J<name> <nd> <ng> <ns> <model>`".to_string(),
+                });
+            }
+            let n_drain = netlist.intern_node(toks[1]);
+            let n_gate = netlist.intern_node(toks[2]);
+            let n_source = netlist.intern_node(toks[3]);
+            audit_nodes(first, &toks[1..4], line_no, sink);
+            let model = toks[4].to_ascii_lowercase();
+            if !netlist.jfet_models.contains_key(&model) {
+                report_undefined_model(
+                    first,
+                    toks[4],
+                    "JFET",
+                    netlist.mosfet_models.contains_key(&model)
+                        || netlist.mesfet_models.contains_key(&model),
+                    "non-JFET",
+                    line_no,
+                    sink,
+                );
+                netlist
+                    .jfet_models
+                    .entry(model.clone())
+                    .or_insert_with(|| JfetModelParams {
+                        name: toks[4].to_string(),
+                        ..Default::default()
+                    });
+            }
+            let tail = &toks[5..];
+            audit_element_tail(Elem::J, first, tail, &netlist.params, line_no, sink);
+            let kv = extract_key_values(&tail.join(" "), &netlist.params);
+            let pos_area = tail
+                .first()
+                .filter(|t| !t.contains('='))
+                .and_then(|t| parse_spice_number(t, &netlist.params));
+            let area = kv.get("area").copied().or(pos_area).unwrap_or(1.0)
+                * instance_multiplier(&kv, first, line_no, sink);
+            netlist.jfets.push(JfetInstance {
+                name: first.to_string(),
+                n_drain,
+                n_gate,
+                n_source,
+                model,
+                area,
+                temp: kv.get("temp").copied(),
+                dtemp: kv.get("dtemp").copied(),
+            });
+        }
+        b'Z' => {
+            if toks.len() < 5 {
+                return Err(SimError::ParseError {
+                    line: line_no,
+                    message: "MESFET requires `Z<name> <nd> <ng> <ns> <model>`".to_string(),
+                });
+            }
+            let n_drain = netlist.intern_node(toks[1]);
+            let n_gate = netlist.intern_node(toks[2]);
+            let n_source = netlist.intern_node(toks[3]);
+            audit_nodes(first, &toks[1..4], line_no, sink);
+            let model = toks[4].to_ascii_lowercase();
+            if !netlist.mesfet_models.contains_key(&model) {
+                report_undefined_model(
+                    first,
+                    toks[4],
+                    "MESFET",
+                    netlist.jfet_models.contains_key(&model),
+                    "JFET",
+                    line_no,
+                    sink,
+                );
+                netlist
+                    .mesfet_models
+                    .entry(model.clone())
+                    .or_insert_with(|| MesfetModelParams {
+                        name: toks[4].to_string(),
+                        ..Default::default()
+                    });
+            }
+            let tail = &toks[5..];
+            audit_element_tail(Elem::Z, first, tail, &netlist.params, line_no, sink);
+            let kv = extract_key_values(&tail.join(" "), &netlist.params);
+            let pos_area = tail
+                .first()
+                .filter(|t| !t.contains('='))
+                .and_then(|t| parse_spice_number(t, &netlist.params));
+            let area = kv.get("area").copied().or(pos_area).unwrap_or(1.0)
+                * instance_multiplier(&kv, first, line_no, sink);
+            netlist.mesfets.push(MesfetInstance {
+                name: first.to_string(),
+                n_drain,
+                n_gate,
+                n_source,
+                model,
+                area,
+                temp: kv.get("temp").copied(),
+                dtemp: kv.get("dtemp").copied(),
+            });
+        }
+        b'S' => {
+            if toks.len() < 6 {
+                return Err(SimError::ParseError {
+                    line: line_no,
+                    message: "Voltage-controlled switch requires `S<name> <n+> <n-> <nc+> <nc-> <model> [ON|OFF]`".to_string(),
+                });
+            }
+            let n_pos = netlist.intern_node(toks[1]);
+            let n_neg = netlist.intern_node(toks[2]);
+            let nc_pos = netlist.intern_node(toks[3]);
+            let nc_neg = netlist.intern_node(toks[4]);
+            audit_nodes(first, &toks[1..5], line_no, sink);
+            let model = toks[5].to_ascii_lowercase();
+            if !netlist.switch_models.contains_key(&model) {
+                report_undefined_model(first, toks[5], "SW", false, "", line_no, sink);
+                netlist
+                    .switch_models
+                    .entry(model.clone())
+                    .or_insert_with(|| SwitchModelParams {
+                        name: toks[5].to_string(),
+                        ..Default::default()
+                    });
+            }
+            let init_on = toks.get(6).is_some_and(|t| t.eq_ignore_ascii_case("on"));
+            netlist.switches.push(SwitchInstance {
+                name: first.to_string(),
+                n_pos,
+                n_neg,
+                nc_pos,
+                nc_neg,
+                model,
+                init_on,
+            });
+        }
+        b'W' => {
+            if toks.len() < 5 {
+                return Err(SimError::ParseError {
+                    line: line_no,
+                    message: "Current-controlled switch requires `W<name> <n+> <n-> <vname> <model> [ON|OFF]`".to_string(),
+                });
+            }
+            let n_pos = netlist.intern_node(toks[1]);
+            let n_neg = netlist.intern_node(toks[2]);
+            audit_nodes(first, &toks[1..3], line_no, sink);
+            let control = toks[3].to_string();
+            state
+                .controls
+                .push((line_no, first.to_string(), control.clone(), b'V'));
+            let model = toks[4].to_ascii_lowercase();
+            if !netlist.switch_models.contains_key(&model) {
+                report_undefined_model(first, toks[4], "CSW", false, "", line_no, sink);
+                netlist
+                    .switch_models
+                    .entry(model.clone())
+                    .or_insert_with(|| SwitchModelParams {
+                        name: toks[4].to_string(),
+                        is_current: true,
+                        ..Default::default()
+                    });
+            }
+            let init_on = toks.get(5).is_some_and(|t| t.eq_ignore_ascii_case("on"));
+            netlist.cswitches.push(CurrentSwitchInstance {
+                name: first.to_string(),
+                n_pos,
+                n_neg,
+                control,
+                model,
+                init_on,
+            });
+        }
+        b'B' => {
+            if toks.len() < 4 {
+                return Err(SimError::ParseError {
+                    line: line_no,
+                    message: "Behavioral source requires `B<name> <n+> <n-> V|I = <expr>`"
+                        .to_string(),
+                });
+            }
+            let n_pos = netlist.intern_node(toks[1]);
+            let n_neg = netlist.intern_node(toks[2]);
+            audit_nodes(first, &toks[1..3], line_no, sink);
+            let rest = toks[3..].join(" ");
+            let trimmed = rest.trim();
+            let (is_voltage, expr_raw) = if let Some(after) = trimmed
+                .strip_prefix('v')
+                .or_else(|| trimmed.strip_prefix('V'))
+                .and_then(|s| s.trim_start().strip_prefix('='))
+            {
+                (true, after.trim())
+            } else if let Some(after) = trimmed
+                .strip_prefix('i')
+                .or_else(|| trimmed.strip_prefix('I'))
+                .and_then(|s| s.trim_start().strip_prefix('='))
+            {
+                (false, after.trim())
+            } else {
+                return Err(SimError::ParseError {
+                    line: line_no,
+                    message: format!(
+                        "{first}: behavioral source must specify `V = <expr>` or `I = <expr>`"
+                    ),
+                });
+            };
+            let expr = crate::expr::unwrap_delimiters(expr_raw).trim().to_string();
+            if expr.is_empty() {
+                return Err(SimError::ParseError {
+                    line: line_no,
+                    message: format!("{first}: empty behavioral expression"),
+                });
+            }
+            netlist.behaviors.push(BehaviorInstance {
+                name: first.to_string(),
+                n_pos,
+                n_neg,
+                is_voltage,
+                expr,
+            });
+        }
+        b'T' => {
+            if toks.len() < 6 {
+                return Err(SimError::ParseError {
+                    line: line_no,
+                    message: "Transmission line requires `T<name> <n1+> <n1-> <n2+> <n2-> Z0=<z0> TD=<td>`".to_string(),
+                });
+            }
+            let p1_pos = netlist.intern_node(toks[1]);
+            let p1_neg = netlist.intern_node(toks[2]);
+            let p2_pos = netlist.intern_node(toks[3]);
+            let p2_neg = netlist.intern_node(toks[4]);
+            audit_nodes(first, &toks[1..5], line_no, sink);
+            let kv = extract_key_values(&toks[5..].join(" "), &netlist.params);
+            let z0 = kv
+                .get("z0")
+                .or_else(|| kv.get("zo"))
+                .copied()
+                .ok_or_else(|| SimError::ParseError {
+                    line: line_no,
+                    message: format!("{first}: transmission line requires `Z0=<impedance>`"),
+                })?;
+            if !(z0 > 0.0 && z0.is_finite()) {
+                return Err(SimError::ParseError {
+                    line: line_no,
+                    message: format!("{first}: Z0={z0} must be positive"),
+                });
+            }
+            let td = if let Some(&td) = kv.get("td") {
+                td
+            } else if let Some(&freq) = kv.get("f") {
+                let nl = kv.get("nl").copied().unwrap_or(0.25);
+                if freq <= 0.0 || !freq.is_finite() {
+                    return Err(SimError::ParseError {
+                        line: line_no,
+                        message: format!("{first}: F={freq} must be positive"),
+                    });
+                }
+                nl / freq
+            } else {
+                return Err(SimError::ParseError {
+                    line: line_no,
+                    message: format!(
+                        "{first}: transmission line requires `TD=<delay>` or `F=<freq>`"
+                    ),
+                });
+            };
+            if !(td > 0.0 && td.is_finite()) {
+                return Err(SimError::ParseError {
+                    line: line_no,
+                    message: format!("{first}: TD={td} must be positive"),
+                });
+            }
+            netlist.tlines.push(TlineInstance {
+                name: first.to_string(),
+                p1_pos,
+                p1_neg,
+                p2_pos,
+                p2_neg,
+                z0,
+                td,
+            });
+        }
+        b'O' => {
+            if toks.len() < 6 {
+                return Err(SimError::ParseError {
+                    line: line_no,
+                    message:
+                        "Lossy transmission line requires `O<name> <n1+> <n1-> <n2+> <n2-> <model>`"
+                            .to_string(),
+                });
+            }
+            let p1_pos = netlist.intern_node(toks[1]);
+            let p1_neg = netlist.intern_node(toks[2]);
+            let p2_pos = netlist.intern_node(toks[3]);
+            let p2_neg = netlist.intern_node(toks[4]);
+            audit_nodes(first, &toks[1..5], line_no, sink);
+            let model = toks[5].to_ascii_lowercase();
+            if !netlist.ltra_models.contains_key(&model) {
+                report_undefined_model(first, toks[5], "LTRA", false, "", line_no, sink);
+                netlist
+                    .ltra_models
+                    .entry(model.clone())
+                    .or_insert_with(|| LtraModelParams {
+                        name: toks[5].to_string(),
+                        ..Default::default()
+                    });
+            }
+            netlist.ltras.push(LtraInstance {
+                name: first.to_string(),
+                p1_pos,
+                p1_neg,
+                p2_pos,
+                p2_neg,
+                model,
+            });
+        }
+        b'N' => {
+            // OpenVAF OSDI device card: `N<name> <n1> ... <nk> <model> [k=v ...]`
+            if toks.len() < 3 {
+                return Err(SimError::ParseError {
+                    line: line_no,
+                    message: "OSDI device requires `N<name> <nodes...> <model> [params...]`"
+                        .to_string(),
+                });
+            }
+            let first_kv_pos = toks[1..]
+                .iter()
+                .position(|t| t.contains('='))
+                .map_or(toks.len(), |idx| idx + 1);
+            if first_kv_pos < 3 {
+                return Err(SimError::ParseError {
+                    line: line_no,
+                    message: format!(
+                        "{first}: OSDI device needs at least one node and a model name"
+                    ),
+                });
+            }
+            let model_idx = first_kv_pos - 1;
+            let model = toks[model_idx].to_ascii_lowercase();
+            if !netlist.osdi_models.contains_key(&model) {
+                report_undefined_model(first, toks[model_idx], "OSDI", false, "", line_no, sink);
+                return Ok(());
+            }
+            audit_nodes(first, &toks[1..model_idx], line_no, sink);
+            let nodes: Vec<usize> = toks[1..model_idx]
+                .iter()
+                .map(|n| netlist.intern_node(n))
+                .collect();
+            let kv = extract_key_values(&toks[first_kv_pos..].join(" "), &netlist.params);
+            let mult = instance_multiplier(&kv, first, line_no, sink);
+            let mut params = kv.clone();
+            params.remove("m");
+            params.remove("temp");
+            params.remove("dtemp");
+            netlist.osdi_devices.push(OsdiDeviceInstance {
+                name: first.to_string(),
+                nodes,
+                model,
+                params,
+                m: mult,
+                temp: kv.get("temp").copied(),
+                dtemp: kv.get("dtemp").copied(),
             });
         }
         _ => {

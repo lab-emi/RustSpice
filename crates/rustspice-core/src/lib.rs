@@ -3,12 +3,14 @@
 //! `CscGatherTable`, hardware [`ComputeBackend`] trait, and OpenVAF/OSDI v0.3 interface.
 
 pub mod backend;
+pub mod devices_ext;
 pub mod diag;
 pub mod error;
 pub mod expr;
 pub mod ext;
 pub mod include;
 pub mod limits;
+pub mod mos_models;
 pub mod netlist;
 pub mod osdi;
 pub mod precision;
@@ -22,11 +24,14 @@ pub use error::{SimError, SimResult};
 pub use ext::ExtDevices;
 pub use limits::ResourceLimits;
 pub use netlist::{
-    parse_netlist, parse_netlist_file, parse_netlist_with_limits, parse_spice_number, AnalysisCmd,
-    CircuitBuilder, DcSweep, DiodeModelParams, MosfetModelParams, MosfetType, Netlist,
+    parse_netlist, parse_netlist_file, parse_netlist_file_with_osdi, parse_netlist_with_limits,
+    parse_netlist_with_osdi, parse_spice_number, AcSweepType, AnalysisCmd, CircuitBuilder, DcSweep,
+    DiodeModelParams, MosfetModelParams, MosfetType, Netlist, OsdiDeviceInstance, OsdiModelCard,
     SourceWaveform,
 };
-pub use osdi::{OsdiDescriptor, OsdiLibrary, OsdiModelInstance};
+pub use osdi::{
+    OsdiDescriptor, OsdiLibrary, OsdiLoadedLibrary, OsdiModelInstance, OsdiRuntimeDevice,
+};
 pub use precision::{Df64, Dual};
 pub use soa::{
     compile_netlist, intrinsic_diode_kernel_eval_with_derivatives,

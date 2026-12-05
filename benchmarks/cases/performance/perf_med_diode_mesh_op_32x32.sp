@@ -6,8 +6,6 @@ Diode-resistor mesh 32x32, one operating point
 * bench.tol.rel: 1e-6
 * bench.tol.abs: 1e-9
 * bench.expect: match
-* bench.known_gap: faer-nonlinear-slow
-* bench.gap.note: solved on the faer supernodal tier (symbolic setup plus one factorisation per Newton iteration), which is slower than ngspice KLU on this nonlinear 2-D mesh
 * bench.ng.solver: both
 * bench.timing: yes
 * bench.size: 1026

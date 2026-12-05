@@ -18,6 +18,10 @@ use rustspice_ir::{
     build_diode_ir, build_mosfet_ekv_ir, build_mosfet_level1_ir, emit_msl_df64_kernel,
 };
 
+#[cfg(target_os = "macos")]
+pub mod metal_gpu;
+pub mod ozaki;
+
 /// Represents a Unified Memory Architecture (`MTLResourceStorageModeShared`) buffer shared
 /// without copy between CPU and Apple GPU.
 #[derive(Clone, Debug)]
@@ -182,7 +186,6 @@ impl MetalUmaBackend {
         }
         let half = Df64::from_f64(0.5);
         let two = Df64::from_f64(2.0);
-        let vt_df = Df64::from_f64(state.temp_vt);
 
         for i in 0..n_mos {
             let vd = DeviceSoaBuffer::node_voltage(voltages, state.mos_drain[i]);
@@ -236,35 +239,27 @@ impl MetalUmaBackend {
                 (vt0, Df64::ZERO)
             };
 
-            let level = state.mos_level[i];
-            let (cdrain, gm, gds, gmbs, did_dw, did_dl, did_dvto, did_dkp) = if level >= 2 {
-                let n_slope = Df64::from_f64(1.3);
-                let vp = (vgs - von) / n_slope;
-                let arg_f =
-                    Df64::from_f64((vp.to_f64() / (2.0 * state.temp_vt)).clamp(-60.0, 60.0));
-                let exp_f = arg_f.exp();
-                let ln_f = (Df64::ONE + exp_f).ln();
-                let i_f = ln_f * ln_f;
-                let d_if_d_vp = ln_f * (exp_f / (Df64::ONE + exp_f)) / vt_df;
-
-                let arg_r = Df64::from_f64(
-                    ((vp - vds).to_f64() / (2.0 * state.temp_vt)).clamp(-60.0, 60.0),
+            let adv_idx = state.mos_adv_idx.get(i).copied().unwrap_or(u32::MAX);
+            let (cdrain, gm, gds, gmbs, did_dw, did_dl, did_dvto, did_dkp) = if adv_idx != u32::MAX
+            {
+                let (cd_f, gm_f, gds_f, gmbs_f) = state.mos_adv[adv_idx as usize].evaluate(
+                    vgs.to_f64(),
+                    vds.to_f64(),
+                    vbs.to_f64(),
+                    state.temp_vt,
                 );
-                let exp_r = arg_r.exp();
-                let ln_r = (Df64::ONE + exp_r).ln();
-                let i_r = ln_r * ln_r;
-                let d_ir_d_vp = ln_r * (exp_r / (Df64::ONE + exp_r)) / vt_df;
-
-                let i_spec_unit = two * n_slope * vt_df * vt_df;
-                let i_norm = (i_f - i_r) * i_spec_unit;
-                let cd = beta * i_norm * clm;
-                let gm_v = beta * i_spec_unit * ((d_if_d_vp - d_ir_d_vp) / n_slope) * clm;
-                let gds_v = beta * i_spec_unit * d_ir_d_vp * clm + beta * i_norm * lambda;
-                let gmbs_v = -gm_v * d_von_d_vbs;
-                let d_w = kp * inv_l * i_norm * clm;
+                let cd = Df64::from_f64(cd_f);
+                let gm_v = Df64::from_f64(gm_f);
+                let gds_v = Df64::from_f64(gds_f);
+                let gmbs_v = Df64::from_f64(gmbs_f);
+                let d_w = cd / Df64::from_f64(state.mos_w[i].max(1e-18));
                 let d_l = -cd * inv_l;
                 let d_vto = Df64::from_f64(-pol) * gm_v;
-                let d_kp = w_over_l * i_norm * clm;
+                let d_kp = if state.mos_kp[i] > 0.0 {
+                    cd / kp
+                } else {
+                    Df64::ZERO
+                };
                 (cd, gm_v, gds_v, gmbs_v, d_w, d_l, d_vto, d_kp)
             } else {
                 let v_ov = vgs - von;

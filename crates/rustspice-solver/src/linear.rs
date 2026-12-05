@@ -20,6 +20,8 @@ use faer::{Mat, Parallelism};
 use rustspice_backend_cpu::{CraneliftTopologyJit, UnrolledSymbolicLu};
 use rustspice_core::{CscMatrix, CsrMatrix, Df64, SimError, SimResult};
 
+use crate::klu::{CircuitKluSnapshot, CircuitSparseLu};
+
 #[inline]
 fn ensure_finite(vec: &[f64]) -> SimResult<()> {
     if vec.iter().all(|v| v.is_finite()) {
@@ -38,6 +40,8 @@ pub enum LinearSolverKind {
     UnrolledSymbolic,
     /// Dense Gaussian elimination with full row partial pivoting (`dim <= 48`).
     DensePartialPivotLu,
+    /// KLU-class BTF + AMD + Gilbert-Peierls Sparse LU with pivot-reusing `refactor`.
+    CircuitKlu,
     /// `faer` Symbolic-Once Supernodal / Simplicial Sparse LU.
     FaerSupernodal,
     /// Jacobi-Preconditioned Conjugate Gradient (`PCG`) iterative solver.
@@ -558,6 +562,7 @@ impl FactorSnapshot {
         match &self.0 {
             SnapshotKind::Unrolled { lu, .. } => Some(lu.len() * 8),
             SnapshotKind::Dense(d) => Some(d.lu.len() * 8 + d.piv.len() * 8),
+            SnapshotKind::Klu(k) => Some(k.known_bytes()),
             SnapshotKind::Faer { .. } => None,
         }
     }
@@ -568,6 +573,7 @@ impl FactorSnapshot {
 enum LiveKind {
     Unrolled,
     Dense,
+    Klu,
     Faer,
 }
 
@@ -578,6 +584,7 @@ enum SnapshotKind {
         jit: std::sync::Arc<CraneliftTopologyJit>,
     },
     Dense(DenseLu),
+    Klu(Box<CircuitKluSnapshot>),
     Faer {
         numeric: Box<NumericLu<usize, f64>>,
         epoch: u64,
@@ -600,8 +607,10 @@ pub struct AdaptiveSparseSolver {
     pcg_ap: Vec<f64>,
     inv_diag: Vec<f64>,
     dense_lu: Option<DenseLu>,
+    klu_cache: Option<CircuitSparseLu>,
     faer_cache: Option<FaerLuCache>,
     factors_valid: bool,
+    factors_in_klu: bool,
     factors_in_faer: bool,
     factors_dense: bool,
 }
@@ -638,11 +647,46 @@ impl AdaptiveSparseSolver {
                 pcg_ap: Vec::new(),
                 inv_diag: Vec::new(),
                 dense_lu,
+                klu_cache: None,
                 faer_cache: None,
                 factors_valid: false,
+                factors_in_klu: false,
                 factors_in_faer: false,
                 factors_dense: false,
             });
+        }
+
+        // Try KLU-class BTF + AMD + Gilbert-Peierls solver first.
+        // Dense-front 3D grids (single coupled block with avg off-diagonal degree >= 5.0 and
+        // size >= 400) benefit from BLAS-3 supernodal panels and route directly to `FaerSupernodal`.
+        let klu_try = CircuitSparseLu::try_new(initial_csc).ok();
+        let prefer_supernodal = klu_try.as_ref().is_some_and(|k| {
+            k.stats.max_block_dim >= 400 && k.stats.max_block_avg_offdiag_deg >= 5.0
+        });
+        if !prefer_supernodal {
+            if let Some(klu_cache) = klu_try {
+                return Ok(Self {
+                    kind: LinearSolverKind::CircuitKlu,
+                    dim,
+                    demoted_from: None,
+                    ordering: None,
+                    unrolled_jit: None,
+                    lu_buf: Vec::new(),
+                    work_buf: vec![0.0; dim],
+                    pcg_r: vec![0.0; dim],
+                    pcg_z: vec![0.0; dim],
+                    pcg_p: vec![0.0; dim],
+                    pcg_ap: vec![0.0; dim],
+                    inv_diag: vec![1.0; dim],
+                    dense_lu,
+                    klu_cache: Some(klu_cache),
+                    faer_cache: None,
+                    factors_valid: false,
+                    factors_in_klu: false,
+                    factors_in_faer: false,
+                    factors_dense: false,
+                });
+            }
         }
 
         let faer_cache = FaerLuCache::try_new(initial_csc).ok();
@@ -660,8 +704,10 @@ impl AdaptiveSparseSolver {
             pcg_ap: vec![0.0; dim],
             inv_diag: vec![1.0; dim],
             dense_lu,
+            klu_cache: None,
             faer_cache,
             factors_valid: false,
+            factors_in_klu: false,
             factors_in_faer: false,
             factors_dense: false,
         })
@@ -679,8 +725,14 @@ impl AdaptiveSparseSolver {
         if dim > Self::MAX_UNROLLED_DIM {
             return None;
         }
+        // Fast-skip 2D/3D meshes and dense medium/large circuit arrays: when dim >= 256 and
+        // average NNZ/row >= 4.2, fill exceeds the unrolled 32*dim budget and CircuitKlu /
+        // FaerSupernodal compiles directly in sub-millisecond time without wasted ordering work.
+        if dim >= 256 && csc.nnz() * 5 >= dim * 21 {
+            return None;
+        }
         // For medium/large matrices (dim >= 256), cap unrolled micro-ops to 32 * dim
-        // so 2D/3D meshes route to `FaerLuCache` (with AMD ordering) instead of generating
+        // so 2D/3D meshes route to `CircuitKlu` / `FaerLuCache` instead of generating
         // hundreds of thousands of unrolled scalar micro-ops.
         let max_ops = if dim >= 256 {
             (32 * dim).min(Self::MAX_UNROLLED_OPS)
@@ -703,7 +755,7 @@ impl AdaptiveSparseSolver {
     /// (`cap_geq = 2C/h`, `ind_req = 2L/h`), ensuring diagonally-dominant transient pivots.
     pub fn refresh_for_transient(&mut self, transient_csc: &CscMatrix<f64>) {
         self.invalidate_factorization();
-        if self.dim <= Self::MAX_UNROLLED_DIM {
+        if self.unrolled_jit.is_some() && self.dim <= Self::MAX_UNROLLED_DIM {
             if let Some((ord, jit_solver, lu_nnz, kind)) = Self::build_unrolled(transient_csc) {
                 self.kind = kind;
                 self.ordering = Some(ord);
@@ -830,8 +882,12 @@ impl AdaptiveSparseSolver {
     #[inline]
     pub fn invalidate_factorization(&mut self) {
         self.factors_valid = false;
+        self.factors_in_klu = false;
         self.factors_in_faer = false;
         self.factors_dense = false;
+        if let Some(k) = &mut self.klu_cache {
+            k.invalidate();
+        }
     }
 
     /// Returns `true` if a valid LU factorization is currently cached.
@@ -850,6 +906,12 @@ impl AdaptiveSparseSolver {
                 .dense_lu
                 .clone()
                 .map(|d| FactorSnapshot(SnapshotKind::Dense(d)));
+        }
+        if self.factors_in_klu {
+            let k = self.klu_cache.as_ref()?;
+            return k
+                .snapshot()
+                .map(|s| FactorSnapshot(SnapshotKind::Klu(Box::new(s))));
         }
         if self.factors_in_faer {
             let c = self.faer_cache.as_ref()?;
@@ -880,6 +942,7 @@ impl AdaptiveSparseSolver {
                     return false;
                 }
                 self.lu_buf.copy_from_slice(lu);
+                self.factors_in_klu = false;
                 self.factors_in_faer = false;
                 self.factors_dense = false;
             }
@@ -890,8 +953,20 @@ impl AdaptiveSparseSolver {
                     return false;
                 }
                 self.dense_lu = Some(d.clone());
+                self.factors_in_klu = false;
                 self.factors_in_faer = false;
                 self.factors_dense = true;
+            }
+            SnapshotKind::Klu(k_snap) => {
+                let Some(k) = self.klu_cache.as_mut() else {
+                    return false;
+                };
+                if self.kind != LinearSolverKind::CircuitKlu || !k.restore(k_snap) {
+                    return false;
+                }
+                self.factors_in_klu = true;
+                self.factors_in_faer = false;
+                self.factors_dense = false;
             }
             SnapshotKind::Faer { numeric, epoch } => {
                 let Some(c) = self.faer_cache.as_mut() else {
@@ -902,6 +977,7 @@ impl AdaptiveSparseSolver {
                 }
                 c.numeric = (**numeric).clone();
                 c.valid = true;
+                self.factors_in_klu = false;
                 self.factors_in_faer = true;
                 self.factors_dense = false;
             }
@@ -918,6 +994,13 @@ impl AdaptiveSparseSolver {
         if self.factors_dense {
             return self.dense_lu.is_some().then_some(LiveKind::Dense);
         }
+        if self.factors_in_klu {
+            return self
+                .klu_cache
+                .as_ref()
+                .filter(|k| k.is_valid())
+                .map(|_| LiveKind::Klu);
+        }
         if self.factors_in_faer {
             return self.faer_cache.is_some().then_some(LiveKind::Faer);
         }
@@ -933,13 +1016,14 @@ impl AdaptiveSparseSolver {
                 let d = self.dense_lu.as_ref()?;
                 Some(d.lu.len() * 8 + d.piv.len() * 8)
             }
+            LiveKind::Klu => Some(self.klu_cache.as_ref()?.known_bytes()),
             LiveKind::Faer => None,
         })
     }
 
     /// Takes the live factors out of the solver (`None` without valid factors) before a refactorization would
-    /// overwrite them, and invalidates them. `faer` factors (whose size has no bound) are moved; unrolled and dense
-    /// factors, whose buffers the next factorization reuses in place, are copied.
+    /// overwrite them, and invalidates them. `faer` factors (whose size has no bound) are moved; unrolled, dense,
+    /// and KLU factors, whose buffers the next factorization reuses in place, are copied.
     pub(crate) fn take_factors(&mut self) -> Option<FactorSnapshot> {
         let snap = match self.live_kind()? {
             LiveKind::Dense => SnapshotKind::Dense(self.dense_lu.clone()?),
@@ -947,6 +1031,7 @@ impl AdaptiveSparseSolver {
                 lu: self.lu_buf.clone(),
                 jit: self.unrolled_jit.clone()?,
             },
+            LiveKind::Klu => SnapshotKind::Klu(Box::new(self.klu_cache.as_ref()?.snapshot()?)),
             LiveKind::Faer => {
                 let c = self.faer_cache.as_mut()?;
                 c.valid = false;
@@ -979,6 +1064,9 @@ impl AdaptiveSparseSolver {
                 self.kind == LinearSolverKind::DensePartialPivotLu
                     && self.dense_lu.as_ref().is_some_and(|x| x.dim == d.dim)
             }
+            SnapshotKind::Klu(_) => {
+                self.kind == LinearSolverKind::CircuitKlu && self.klu_cache.is_some()
+            }
             SnapshotKind::Faer { epoch, .. } => {
                 self.kind == LinearSolverKind::FaerSupernodal
                     && self.faer_cache.as_ref().is_some_and(|c| c.epoch == *epoch)
@@ -993,6 +1081,7 @@ impl AdaptiveSparseSolver {
         let prev = match snap.0 {
             SnapshotKind::Unrolled { lu, jit } => {
                 let old = std::mem::replace(&mut self.lu_buf, lu);
+                self.factors_in_klu = false;
                 self.factors_in_faer = false;
                 self.factors_dense = false;
                 (live == Some(LiveKind::Unrolled))
@@ -1000,10 +1089,28 @@ impl AdaptiveSparseSolver {
             }
             SnapshotKind::Dense(d) => {
                 let old = self.dense_lu.replace(d);
+                self.factors_in_klu = false;
                 self.factors_in_faer = false;
                 self.factors_dense = true;
                 old.filter(|_| live == Some(LiveKind::Dense))
                     .map(SnapshotKind::Dense)
+            }
+            SnapshotKind::Klu(k_snap) => {
+                let Some(k) = self.klu_cache.as_mut() else {
+                    return Err(FactorSnapshot(SnapshotKind::Klu(k_snap)));
+                };
+                match k.swap_snapshot(*k_snap) {
+                    Ok(old) => {
+                        self.factors_in_klu = true;
+                        self.factors_in_faer = false;
+                        self.factors_dense = false;
+                        old.filter(|_| live == Some(LiveKind::Klu))
+                            .map(|o| SnapshotKind::Klu(Box::new(o)))
+                    }
+                    Err(returned) => {
+                        return Err(FactorSnapshot(SnapshotKind::Klu(Box::new(returned))))
+                    }
+                }
             }
             SnapshotKind::Faer { mut numeric, epoch } => {
                 let c = self
@@ -1012,6 +1119,7 @@ impl AdaptiveSparseSolver {
                     .expect("checked above: the faer cache exists");
                 std::mem::swap(&mut c.numeric, &mut *numeric);
                 c.valid = true;
+                self.factors_in_klu = false;
                 self.factors_in_faer = true;
                 self.factors_dense = false;
                 (live == Some(LiveKind::Faer)).then_some(SnapshotKind::Faer { numeric, epoch })
@@ -1046,6 +1154,7 @@ impl AdaptiveSparseSolver {
                     x[old_i] = ord.x_perm[new_i];
                 }
                 self.factors_valid = true;
+                self.factors_in_klu = false;
                 self.factors_in_faer = false;
                 self.factors_dense = false;
                 return Ok(());
@@ -1072,6 +1181,29 @@ impl AdaptiveSparseSolver {
                     }
                     self.unrolled_jit = Some(std::sync::Arc::new(new_jit));
                     self.factors_valid = true;
+                    self.factors_in_klu = false;
+                    self.factors_in_faer = false;
+                    self.factors_dense = false;
+                    return Ok(());
+                }
+            }
+        }
+
+        // Tier 2A: KLU-class BTF + AMD + Gilbert-Peierls + pivot-reusing `refactor`
+        if self.klu_cache.is_some() {
+            if let Some(klu) = &mut self.klu_cache {
+                if klu.factorize(csc).is_ok() && klu.solve(rhs, x).is_ok() {
+                    if matches!(
+                        self.kind,
+                        LinearSolverKind::CraneliftJit | LinearSolverKind::UnrolledSymbolic
+                    ) {
+                        self.demoted_from.get_or_insert(self.kind);
+                    }
+                    self.ordering = None;
+                    self.unrolled_jit = None;
+                    self.kind = LinearSolverKind::CircuitKlu;
+                    self.factors_valid = true;
+                    self.factors_in_klu = true;
                     self.factors_in_faer = false;
                     self.factors_dense = false;
                     return Ok(());
@@ -1093,13 +1225,39 @@ impl AdaptiveSparseSolver {
                 self.unrolled_jit = None;
                 self.kind = LinearSolverKind::DensePartialPivotLu;
                 self.factors_valid = true;
+                self.factors_in_klu = false;
                 self.factors_in_faer = false;
                 self.factors_dense = true;
                 return Ok(());
             }
         }
 
-        // Fallback 2: `faer` Symbolic-Once Supernodal / Simplicial Sparse LU
+        // Fallback 2: Try KLU-class solver on demotion from Unrolled before falling back to Faer
+        if self.klu_cache.is_none() && self.faer_cache.is_none() {
+            if let Ok(mut klu) = CircuitSparseLu::try_new(csc) {
+                let prefer_supernodal =
+                    klu.stats.max_block_dim >= 400 && klu.stats.max_block_avg_offdiag_deg >= 5.0;
+                if !prefer_supernodal && klu.factorize(csc).is_ok() && klu.solve(rhs, x).is_ok() {
+                    if matches!(
+                        self.kind,
+                        LinearSolverKind::CraneliftJit | LinearSolverKind::UnrolledSymbolic
+                    ) {
+                        self.demoted_from.get_or_insert(self.kind);
+                    }
+                    self.ordering = None;
+                    self.unrolled_jit = None;
+                    self.klu_cache = Some(klu);
+                    self.kind = LinearSolverKind::CircuitKlu;
+                    self.factors_valid = true;
+                    self.factors_in_klu = true;
+                    self.factors_in_faer = false;
+                    self.factors_dense = false;
+                    return Ok(());
+                }
+            }
+        }
+
+        // Fallback 3: `faer` Symbolic-Once Supernodal / Simplicial Sparse LU
         if matches!(
             self.kind,
             LinearSolverKind::CraneliftJit | LinearSolverKind::UnrolledSymbolic
@@ -1123,6 +1281,11 @@ impl AdaptiveSparseSolver {
                 dense.solve(rhs, x);
                 ensure_finite(x)?;
                 return Ok(());
+            }
+        }
+        if self.factors_in_klu {
+            if let Some(klu) = &mut self.klu_cache {
+                return klu.solve(rhs, x);
             }
         }
         if !self.factors_in_faer {
@@ -1160,6 +1323,11 @@ impl AdaptiveSparseSolver {
                 return Ok(());
             }
         }
+        if self.factors_valid && self.factors_in_klu {
+            if let Some(klu) = &mut self.klu_cache {
+                return klu.solve_transpose(rhs, lambda);
+            }
+        }
         if self.factors_valid && !self.factors_in_faer {
             if let (Some(ord), Some(jit)) = (&mut self.ordering, &self.unrolled_jit) {
                 for (new_i, &old_i) in ord.perm.iter().enumerate() {
@@ -1187,6 +1355,16 @@ impl AdaptiveSparseSolver {
             }
         }
 
+        if let Some(klu) = &mut self.klu_cache {
+            if klu.factorize(csc).is_ok() {
+                self.factors_valid = true;
+                self.factors_in_klu = true;
+                self.factors_in_faer = false;
+                self.factors_dense = false;
+                return klu.solve_transpose(rhs, lambda);
+            }
+        }
+
         if self.faer_cache.is_none() {
             self.faer_cache = Some(FaerLuCache::try_new(csc)?);
         }
@@ -1194,6 +1372,7 @@ impl AdaptiveSparseSolver {
         if !self.factors_valid || !self.factors_in_faer {
             cache.factorize(csc)?;
             self.factors_valid = true;
+            self.factors_in_klu = false;
             self.factors_in_faer = true;
             self.factors_dense = false;
         }
@@ -1214,6 +1393,7 @@ impl AdaptiveSparseSolver {
         cache.solve(rhs, x)?;
         self.kind = LinearSolverKind::FaerSupernodal;
         self.factors_valid = true;
+        self.factors_in_klu = false;
         self.factors_in_faer = true;
         self.factors_dense = false;
         Ok(())

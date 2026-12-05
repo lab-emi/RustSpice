@@ -4,8 +4,6 @@ NPN Gummel-Poon with VAF/IKF/ISE/RB/RE (collector family)
 * bench.title: NPN Gummel-Poon with VAF/IKF/ISE/RB/RE (collector family)
 * bench.probes: i(vce)
 * bench.expect: match
-* bench.known_gap: unsupported-device-loud
-* bench.gap.note: Q card refused loudly (exit 1, ParseError `Unsupported device card Q1`); ngspice solves the 21-point family (|i(vce)| up to 1.56 mA)
 * bench.tags: bjt, dc, unsupported
 * bench.note: reference verified independently: own Gummel-Poon solve (python fsolve: VAF early effect, IKF high-injection qb, ISE/NE base recombination, RB/RE/RC series resistances, gmin) equals tight ngspice to 2.7e-8 relative on every sweep point
 VCE c 0 0

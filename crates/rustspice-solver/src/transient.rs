@@ -638,6 +638,9 @@ impl TransientSolver {
         if let Some(tm) = tmax.filter(|v| v.is_finite() && *v > 0.0) {
             hmax = hmax.min(tm);
         }
+        if let Some(min_td) = topo.soa.ext.min_tline_delay() {
+            hmax = hmax.min(0.5 * min_td);
+        }
         // Breakpoints closer than this are one instant; steps shorter than `hmin` are never forced.
         let teps = 1e-9 * hmax;
         let hmin = 1e-12 * hmax;
@@ -692,7 +695,10 @@ impl TransientSolver {
         // Refresh static-pivot symbolic LU with the transient companion conductances stamped on the diagonal so
         // capacitor/inductor meshes and ladders select diagonally dominant pivots rather than the open-cap /
         // short-inductor DC operating-point pivots.
-        if !topo.soa.cap_names.is_empty() || !topo.soa.ind_names.is_empty() {
+        if !topo.soa.cap_names.is_empty()
+            || !topo.soa.ind_names.is_empty()
+            || topo.soa.ext.has_tlines()
+        {
             Self::update_companion(topo, IntegrationMethod::Bdf1, h_next, 0.0);
             backend.evaluate_devices(&mut topo.soa, &x)?;
             backend.stamp_jacobian(&topo.soa, &mut topo.jacobian, &mut self.rhs_scratch)?;
@@ -700,10 +706,11 @@ impl TransientSolver {
             linear_solver.invalidate_factorization();
         }
 
-        let is_linear = topo.soa.is_linear();
+        let is_linear = topo.soa.is_linear() && topo.soa.ext.ltra.is_empty();
         let has_reactive = !topo.soa.cap_names.is_empty()
             || !topo.soa.ind_names.is_empty()
-            || topo.soa.ext.stores_charge();
+            || topo.soa.ext.stores_charge()
+            || topo.soa.ext.has_tlines();
         // a linear circuit keeps its steps on the `hmax / 2^k` ladder
         let quantized = is_linear && has_reactive;
         let land_rows = !is_linear || !has_reactive;
@@ -982,7 +989,7 @@ impl TransientSolver {
             }
             self.cap_v_prev3.copy_from_slice(&topo.soa.cap_v_prev2);
             self.ind_i_prev3.copy_from_slice(&topo.soa.ind_i_prev2);
-            Self::commit_reactive_history(topo, &x);
+            Self::commit_reactive_history(topo, t_new, &x);
             x_acc_prev2.copy_from_slice(&x_acc_prev);
             x_acc_prev.copy_from_slice(&x_acc);
             x_acc.copy_from_slice(&x);
@@ -1223,16 +1230,44 @@ impl TransientSolver {
             })
     }
 
-    /// The earliest source breakpoint after `t` (by more than `teps`) and before `tstop`.
+    /// The earliest source (or transmission-line-delayed source) breakpoint after `t` and before `tstop`.
     fn next_source_breakpoint(soa: &DeviceSoaBuffer, t: f64, teps: f64, tstop: f64) -> Option<f64> {
-        soa.vsrc_waveforms
+        let mut best = soa
+            .vsrc_waveforms
             .iter()
             .chain(soa.isrc_waveforms.iter())
             .filter_map(|w| w.next_breakpoint(t + teps))
             .filter(|&bp| bp < tstop - teps)
             .fold(None, |acc: Option<f64>, bp| {
                 Some(acc.map_or(bp, |a| a.min(bp)))
-            })
+            });
+
+        // Propagate delayed arrival breakpoints `bp_src + k * td` for transmission lines (`T` / `O`).
+        let delays = soa.ext.tline_delays();
+        if !delays.is_empty() {
+            for &td in &delays {
+                for k in 1..=16usize {
+                    let shift = (k as f64) * td;
+                    if shift >= tstop {
+                        break;
+                    }
+                    let q_t = (t - shift).max(-teps * 2.0);
+                    for w in soa.vsrc_waveforms.iter().chain(soa.isrc_waveforms.iter()) {
+                        // Also include `t = 0` start corners shifted by `k * td`
+                        if t + teps < shift && shift < tstop - teps {
+                            best = Some(best.map_or(shift, |a| a.min(shift)));
+                        }
+                        if let Some(bp_orig) = w.next_breakpoint(q_t + teps) {
+                            let bp_del = bp_orig + shift;
+                            if bp_del > t + teps && bp_del < tstop - teps {
+                                best = Some(best.map_or(bp_del, |a| a.min(bp_del)));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        best
     }
 
     /// Solves a linear circuit whose matrix (and LU factors) did not change: only the source values and the
@@ -1255,6 +1290,11 @@ impl TransientSolver {
         }
         for i in 0..soa.ind_names.len() {
             soa.rhs_buf[soa.ind_rhs_buf_idx[i] as usize] = soa.ind_veq[i];
+        }
+        if !soa.ext.tlines.is_empty() {
+            let t_now = soa.transient_time;
+            soa.ext
+                .evaluate_tlines(true, t_now, &mut soa.cond_buf, &mut soa.rhs_buf);
         }
         // Assemble only the RHS vector (zero matrix work)
         soa.dynamic_gather_table
@@ -1430,7 +1470,7 @@ impl TransientSolver {
     }
 
     #[inline]
-    fn commit_reactive_history(topo: &mut CompiledTopology, x: &[f64]) {
+    fn commit_reactive_history(topo: &mut CompiledTopology, t: f64, x: &[f64]) {
         for i in 0..topo.soa.cap_names.len() {
             let vp = DeviceSoaBuffer::node_voltage(x, topo.soa.cap_n_pos[i]);
             let vn = DeviceSoaBuffer::node_voltage(x, topo.soa.cap_n_neg[i]);
@@ -1452,6 +1492,7 @@ impl TransientSolver {
         }
         let (a0, vt) = (topo.soa.transient_g_scale, topo.soa.temp_vt);
         topo.soa.ext.commit_charges(x, a0, vt);
+        topo.soa.ext.commit_tlines(t, x);
     }
 }
 
@@ -1575,7 +1616,10 @@ mod tests {
             let compile = || AdaptiveSparseSolver::compile(&grid(n, 1.0)).unwrap();
             let mut solver = compile();
             assert_eq!(
-                solver.kind == crate::LinearSolverKind::FaerSupernodal,
+                matches!(
+                    solver.kind,
+                    crate::LinearSolverKind::CircuitKlu | crate::LinearSolverKind::FaerSupernodal
+                ),
                 faer,
                 "{n}x{n} grid: tier {:?}",
                 solver.kind
@@ -1603,8 +1647,9 @@ mod tests {
                 solver.factorize_and_solve(&grid(n, g), &b, &mut x).unwrap();
                 cache.insert_live(g, solver.live_factor_bytes().unwrap());
             }
-            // entries held, the live one included (unrolled factors: up to 8)
-            let held = if faer {
+            // entries held, the live one included (factors with known byte size: up to 8; faer unknown-size: 4)
+            let is_faer = solver.kind == crate::LinearSolverKind::FaerSupernodal;
+            let held = if is_faer {
                 FACTOR_CACHE_FAER_ENTRIES
             } else {
                 scales.len()
@@ -1616,7 +1661,7 @@ mod tests {
                 "the live entry is not stored twice"
             );
             let keys = |c: &FactorCache| c.entries.iter().map(|(s, _)| *s).collect::<Vec<_>>();
-            if faer {
+            if is_faer {
                 // four entries: the oldest scale was evicted
                 assert_eq!(keys(&cache), [2.0, 3.0, 4.0]);
                 assert!(!cache.restore(&mut solver, 1.0));
@@ -1640,7 +1685,7 @@ mod tests {
                 .unwrap();
             cache.insert_live(6.0, solver.live_factor_bytes().unwrap());
             assert_eq!(cache.live, Some(6.0));
-            if faer {
+            if is_faer {
                 assert_eq!(keys(&cache), [3.0, 5.0, 2.0]);
             } else {
                 assert_eq!(keys(&cache), [1.0, 4.0, 3.0, 5.0, 2.0]);

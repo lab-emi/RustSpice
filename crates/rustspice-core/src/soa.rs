@@ -6,6 +6,10 @@ use std::ops::{Deref, DerefMut};
 use rustspice_macros::spice_device;
 use serde::{Deserialize, Serialize};
 
+use crate::devices_ext::{
+    compile_behavior_expr, BehaviorKind, BehaviorSource, BjtDevice, FetDevice, FetKind,
+    LosslessTline, LossyTline, SwitchControl, SwitchDevice,
+};
 use crate::error::{SimError, SimResult};
 use crate::ext::{ExtDevices, Junction, MeyerCaps, Mutual, PolySource};
 use crate::netlist::{CapacitorInstance, Netlist, ResistorInstance, SourceWaveform};
@@ -125,6 +129,9 @@ pub struct DeviceSoaBuffer {
     pub temp_vt: f64,
     pub is_transient: bool,
     pub transient_g_scale: f64,
+    /// Current transient simulation time `t` in seconds (`0.0` during DC `.op` / `.dc`).
+    #[serde(default)]
+    pub transient_time: f64,
     /// Set during `evaluate_devices` when any junction limiter (`pnjlim` / exponent clamp)
     /// modified a trial terminal voltage so the outer Newton loop does not accept a damped step as converged.
     pub limiter_active: bool,
@@ -198,6 +205,10 @@ pub struct DeviceSoaBuffer {
     pub vsrc_branch_idx: Vec<usize>,
     pub vsrc_waveforms: Vec<SourceWaveform>,
     pub vsrc_values: AlignedVec<f64>,
+    #[serde(default)]
+    pub vsrc_ac_mag: Vec<f64>,
+    #[serde(default)]
+    pub vsrc_ac_phase_deg: Vec<f64>,
     pub vsrc_branch_buf_idx: Vec<u32>,
     pub vsrc_rhs_buf_idx: Vec<u32>,
 
@@ -207,6 +218,10 @@ pub struct DeviceSoaBuffer {
     pub isrc_n_neg: Vec<usize>,
     pub isrc_waveforms: Vec<SourceWaveform>,
     pub isrc_values: AlignedVec<f64>,
+    #[serde(default)]
+    pub isrc_ac_mag: Vec<f64>,
+    #[serde(default)]
+    pub isrc_ac_phase_deg: Vec<f64>,
     pub isrc_rhs_buf_idx: Vec<u32>,
 
     // --- PN Junction Diodes (SoA) ---
@@ -237,6 +252,10 @@ pub struct DeviceSoaBuffer {
     pub mos_bulk: Vec<usize>,
     pub mos_polarity: AlignedVec<f64>,
     pub mos_level: Vec<u32>,
+    /// Index into `mos_adv` for `LEVEL=2, 3, 4, 6` MOSFETs (`u32::MAX` for Level-1 fast path).
+    pub mos_adv_idx: Vec<u32>,
+    /// Compiled per-instance parameters for `LEVEL=2, 3, 4, 6` MOSFETs (empty on Level-1 decks).
+    pub mos_adv: Vec<crate::mos_models::MosAdvInstance>,
     pub mos_kp: AlignedVec<f64>,
     pub mos_w: AlignedVec<f64>,
     pub mos_l: AlignedVec<f64>,
@@ -322,6 +341,7 @@ impl DeviceSoaBuffer {
 
     /// Updates independent voltage and current source waveforms for time `t` (or DC if `None`).
     pub fn update_sources_at_time(&mut self, t: Option<f64>) {
+        self.transient_time = t.unwrap_or(0.0);
         for (i, wf) in self.vsrc_waveforms.iter().enumerate() {
             let v = match t {
                 Some(time) => wf.evaluate_at(time),
@@ -1042,12 +1062,335 @@ pub fn compile_netlist(netlist: &Netlist) -> SimResult<CompiledTopology> {
         }
     }
 
+    // Split out series resistances of BJT (`RB`, `RC`, `RE`), JFET (`RD`, `RS`), and MESFET (`RD`, `RS`)
+    // into internal nodes before computing `num_nodes` and `mna_dim`.
+    let mut bjt_compiled: Vec<BjtDevice> = Vec::with_capacity(netlist.bjts.len());
+    for q in &netlist.bjts {
+        let m = netlist
+            .bjt_models
+            .get(&q.model)
+            .cloned()
+            .unwrap_or_default();
+        let (t, tnom) = device_temperatures(netlist, &q.name, q.temp, q.dtemp, m.tnom)?;
+        let t_circuit =
+            netlist.temp.unwrap_or(crate::temperature::DEFAULT_TEMP_C) + crate::temperature::KELVIN;
+        let t_scale = if t == t_circuit { 1.0 } else { t / t_circuit };
+        let is_t = crate::temperature::diode_saturation_current(
+            m.is,
+            1.0,
+            m.eg.unwrap_or(1.11),
+            m.xti.unwrap_or(3.0),
+            t,
+            tnom,
+        ) * q.area;
+        let ise_t = if m.ise > 0.0 {
+            crate::temperature::diode_saturation_current(
+                m.ise,
+                m.ne,
+                m.eg.unwrap_or(1.11),
+                m.xti.unwrap_or(3.0),
+                t,
+                tnom,
+            ) * q.area
+        } else {
+            0.0
+        };
+        let isc_t = if m.isc > 0.0 {
+            crate::temperature::diode_saturation_current(
+                m.isc,
+                m.nc,
+                m.eg.unwrap_or(1.11),
+                m.xti.unwrap_or(3.0),
+                t,
+                tnom,
+            ) * q.area
+        } else {
+            0.0
+        };
+        let mut nc = q.n_collector;
+        let mut nb = q.n_base;
+        let mut ne = q.n_emitter;
+        if m.rc > 0.0 {
+            nc = internal_node(&mut node_names, format!("{}#collector", q.name));
+            extra_resistors.push(ResistorInstance {
+                name: format!("{}#rc", q.name),
+                n_pos: q.n_collector,
+                n_neg: nc,
+                resistance: m.rc / q.area,
+            });
+        }
+        if m.rb > 0.0 {
+            nb = internal_node(&mut node_names, format!("{}#base", q.name));
+            extra_resistors.push(ResistorInstance {
+                name: format!("{}#rb", q.name),
+                n_pos: q.n_base,
+                n_neg: nb,
+                resistance: m.rb / q.area,
+            });
+        }
+        if m.re > 0.0 {
+            ne = internal_node(&mut node_names, format!("{}#emitter", q.name));
+            extra_resistors.push(ResistorInstance {
+                name: format!("{}#re", q.name),
+                n_pos: q.n_emitter,
+                n_neg: ne,
+                resistance: m.re / q.area,
+            });
+        }
+        let mut dev = BjtDevice {
+            name: q.name.clone(),
+            collector: nc,
+            base: nb,
+            emitter: ne,
+            polarity: m.bjt_type.sign(),
+            is: is_t,
+            bf: m.bf,
+            br: m.br,
+            nf: m.nf * t_scale,
+            nr: m.nr * t_scale,
+            inv_vaf: m.vaf.map_or(0.0, |v| 1.0 / v),
+            inv_var: m.var.map_or(0.0, |v| 1.0 / v),
+            inv_ikf: m.ikf.map_or(0.0, |v| 1.0 / (v * q.area)),
+            inv_ikr: m.ikr.map_or(0.0, |v| 1.0 / (v * q.area)),
+            ise: ise_t,
+            ne: m.ne * t_scale,
+            isc: isc_t,
+            nc: m.nc * t_scale,
+            cje: crate::temperature::junction_capacitance(m.cje, m.mje, m.vje, t, tnom) * q.area,
+            vje: crate::temperature::junction_potential(m.vje, t, tnom),
+            mje: m.mje,
+            cjc: crate::temperature::junction_capacitance(m.cjc, m.mjc, m.vjc, t, tnom) * q.area,
+            vjc: crate::temperature::junction_potential(m.vjc, t, tnom),
+            mjc: m.mjc,
+            fc: m.fc,
+            tf: m.tf,
+            tr: m.tr,
+            ..Default::default()
+        };
+        dev.prepare(vt);
+        bjt_compiled.push(dev);
+    }
+
+    let mut fet_compiled: Vec<FetDevice> =
+        Vec::with_capacity(netlist.jfets.len() + netlist.mesfets.len());
+    for j in &netlist.jfets {
+        let m = netlist
+            .jfet_models
+            .get(&j.model)
+            .cloned()
+            .unwrap_or_default();
+        let mut nd = j.n_drain;
+        let mut ns = j.n_source;
+        if m.rd > 0.0 {
+            nd = internal_node(&mut node_names, format!("{}#drain", j.name));
+            extra_resistors.push(ResistorInstance {
+                name: format!("{}#rd", j.name),
+                n_pos: j.n_drain,
+                n_neg: nd,
+                resistance: m.rd / j.area,
+            });
+        }
+        if m.rs > 0.0 {
+            ns = internal_node(&mut node_names, format!("{}#source", j.name));
+            extra_resistors.push(ResistorInstance {
+                name: format!("{}#rs", j.name),
+                n_pos: j.n_source,
+                n_neg: ns,
+                resistance: m.rs / j.area,
+            });
+        }
+        let mut dev = FetDevice {
+            name: j.name.clone(),
+            kind: FetKind::Jfet,
+            drain: nd,
+            gate: j.n_gate,
+            source: ns,
+            polarity: if m.is_p { -1.0 } else { 1.0 },
+            vto: m.vto,
+            beta: m.beta * j.area,
+            lambda: m.lambda,
+            b_statz: 0.0,
+            alpha: 0.0,
+            is: m.is * j.area,
+            cgs: m.cgs * j.area,
+            cgd: m.cgd * j.area,
+            pb: m.pb,
+            fc: m.fc,
+            ..Default::default()
+        };
+        dev.prepare(vt);
+        fet_compiled.push(dev);
+    }
+    for z in &netlist.mesfets {
+        let m = netlist
+            .mesfet_models
+            .get(&z.model)
+            .cloned()
+            .unwrap_or_default();
+        let mut nd = z.n_drain;
+        let mut ns = z.n_source;
+        if m.rd > 0.0 {
+            nd = internal_node(&mut node_names, format!("{}#drain", z.name));
+            extra_resistors.push(ResistorInstance {
+                name: format!("{}#rd", z.name),
+                n_pos: z.n_drain,
+                n_neg: nd,
+                resistance: m.rd / z.area,
+            });
+        }
+        if m.rs > 0.0 {
+            ns = internal_node(&mut node_names, format!("{}#source", z.name));
+            extra_resistors.push(ResistorInstance {
+                name: format!("{}#rs", z.name),
+                n_pos: z.n_source,
+                n_neg: ns,
+                resistance: m.rs / z.area,
+            });
+        }
+        let mut dev = FetDevice {
+            name: z.name.clone(),
+            kind: FetKind::MesfetStatz,
+            drain: nd,
+            gate: z.n_gate,
+            source: ns,
+            polarity: if m.is_p { -1.0 } else { 1.0 },
+            vto: m.vto,
+            beta: m.beta * z.area,
+            lambda: m.lambda,
+            b_statz: m.b,
+            alpha: m.alpha,
+            is: m.is * z.area,
+            cgs: m.cgs * z.area,
+            cgd: m.cgd * z.area,
+            pb: m.pb,
+            fc: m.fc,
+            ..Default::default()
+        };
+        dev.prepare(vt);
+        fet_compiled.push(dev);
+    }
+
+    // LTRA lines with L == 0 and R > 0, C > 0 (distributed RC line) expand cleanly into a 32-section T-ladder;
+    // RLC / RLGC lines (L > 0, C > 0) use the exact Bessel impulse-response convolution model.
+    let mut rlc_ltras: Vec<(
+        &crate::netlist::LtraInstance,
+        crate::netlist::LtraModelParams,
+    )> = Vec::new();
+    for o in &netlist.ltras {
+        let m = netlist
+            .ltra_models
+            .get(&o.model)
+            .cloned()
+            .unwrap_or_default();
+        if m.l > 0.0 && m.c > 0.0 && m.len > 0.0 {
+            rlc_ltras.push((o, m));
+        } else if m.r > 0.0 && m.c > 0.0 && m.len > 0.0 {
+            // Distributed RC line: 32-section symmetric T-ladder
+            const N_SEC: usize = 32;
+            let r_seg = m.r * m.len / (N_SEC as f64);
+            let c_seg = m.c * m.len / (N_SEC as f64);
+            let g_seg = m.g * m.len / (N_SEC as f64);
+            let mut prev_node = o.p1_pos;
+            let ref_node = o.p1_neg;
+            for k in 0..N_SEC {
+                let mid = internal_node(&mut node_names, format!("{}#rc_mid_{k}", o.name));
+                extra_resistors.push(ResistorInstance {
+                    name: format!("{}#r_a_{k}", o.name),
+                    n_pos: prev_node,
+                    n_neg: mid,
+                    resistance: 0.5 * r_seg,
+                });
+                extra_capacitors.push(CapacitorInstance {
+                    name: format!("{}#c_{k}", o.name),
+                    n_pos: mid,
+                    n_neg: ref_node,
+                    capacitance: c_seg,
+                    ic: None,
+                });
+                if g_seg > 0.0 {
+                    extra_resistors.push(ResistorInstance {
+                        name: format!("{}#g_{k}", o.name),
+                        n_pos: mid,
+                        n_neg: ref_node,
+                        resistance: 1.0 / g_seg,
+                    });
+                }
+                let next_node = if k + 1 == N_SEC {
+                    o.p2_pos
+                } else {
+                    internal_node(&mut node_names, format!("{}#rc_n_{k}", o.name))
+                };
+                extra_resistors.push(ResistorInstance {
+                    name: format!("{}#r_b_{k}", o.name),
+                    n_pos: mid,
+                    n_neg: next_node,
+                    resistance: 0.5 * r_seg,
+                });
+                prev_node = next_node;
+            }
+        } else {
+            return Err(SimError::TopologyError(format!(
+                "LTRA `{}` (model `{}`): requires positive LEN and either (L > 0, C > 0) or (R > 0, C > 0)",
+                o.name, m.name
+            )));
+        }
+    }
+
+    // Instantiate live OpenVAF OSDI devices (resolving collapsible internal nodes before finalizing `num_nodes`).
+    let mut osdi_compiled: Vec<crate::osdi::OsdiRuntimeDevice> =
+        Vec::with_capacity(netlist.osdi_devices.len());
+    if !netlist.osdi_devices.is_empty() {
+        let mut loaded_libs = Vec::with_capacity(netlist.osdi_libraries.len());
+        for path in &netlist.osdi_libraries {
+            loaded_libs.push(crate::osdi::OsdiLoadedLibrary::load(path)?);
+        }
+        for inst in &netlist.osdi_devices {
+            let mcard = netlist.osdi_models.get(&inst.model).ok_or_else(|| {
+                SimError::OsdiError(format!(
+                    "OSDI device `{}` references unknown OSDI model `{}`",
+                    inst.name, inst.model
+                ))
+            })?;
+            let (lib, desc_idx) = loaded_libs
+                .iter()
+                .find_map(|l| {
+                    l.find_descriptor(&mcard.module_name)
+                        .map(|idx| (l.clone(), idx))
+                })
+                .ok_or_else(|| {
+                    SimError::OsdiError(format!(
+                        "OSDI module `{}` (model `{}`) not found in any loaded `.osdi` library",
+                        mcard.module_name, mcard.name
+                    ))
+                })?;
+            let (t_kelvin, _) =
+                device_temperatures(netlist, &inst.name, inst.temp, inst.dtemp, None)?;
+            let dev = crate::osdi::OsdiRuntimeDevice::instantiate(
+                inst.name.clone(),
+                mcard.name.clone(),
+                lib,
+                desc_idx,
+                &inst.nodes,
+                &mcard.params,
+                &inst.params,
+                inst.m,
+                t_kelvin,
+                |nname| internal_node(&mut node_names, format!("{}#{nname}", inst.name)),
+            )?;
+            osdi_compiled.push(dev);
+        }
+    }
+
+    let num_b_vsrc = netlist.behaviors.iter().filter(|b| b.is_voltage).count();
     let num_nodes = node_names.len() - 1;
     let mna_dim = num_nodes
         + netlist.v_sources.len()
         + netlist.inductors.len()
         + netlist.vcvs.len()
-        + netlist.ccvs.len();
+        + netlist.ccvs.len()
+        + num_b_vsrc
+        + 2 * netlist.tlines.len()
+        + 2 * rlc_ltras.len();
     if mna_dim == 0 {
         return Err(SimError::TopologyError(
             "Circuit contains no non-ground nodes or branches".to_string(),
@@ -1182,6 +1525,8 @@ pub fn compile_netlist(netlist: &Netlist) -> SimResult<CompiledTopology> {
         soa.vsrc_branch_idx.push(br);
         soa.vsrc_waveforms.push(vs.waveform.clone());
         soa.vsrc_values.push(dc_val);
+        soa.vsrc_ac_mag.push(vs.ac_mag);
+        soa.vsrc_ac_phase_deg.push(vs.ac_phase_deg);
         soa.vsrc_branch_buf_idx.push(br_cond_idx);
         soa.vsrc_rhs_buf_idx.push(rhs_idx);
 
@@ -1397,6 +1742,8 @@ pub fn compile_netlist(netlist: &Netlist) -> SimResult<CompiledTopology> {
         soa.isrc_n_neg.push(isrc.n_neg);
         soa.isrc_waveforms.push(isrc.waveform.clone());
         soa.isrc_values.push(dc_val);
+        soa.isrc_ac_mag.push(isrc.ac_mag);
+        soa.isrc_ac_phase_deg.push(isrc.ac_phase_deg);
         soa.isrc_rhs_buf_idx.push(rhs_idx);
 
         if isrc.n_pos > 0 {
@@ -1455,7 +1802,8 @@ pub fn compile_netlist(netlist: &Netlist) -> SimResult<CompiledTopology> {
             .get(&mos.model)
             .cloned()
             .unwrap_or_default();
-        let l_val = mos.l.unwrap_or(m.l_default);
+        let l_drawn = mos.l.unwrap_or(m.l_default);
+        let l_val = l_drawn;
         if l_val == 0.0 {
             return Err(SimError::TopologyError(format!(
                 "MOSFET `{}` has zero channel length L=0",
@@ -1488,6 +1836,36 @@ pub fn compile_netlist(netlist: &Netlist) -> SimResult<CompiledTopology> {
         soa.mos_bulk.push(mos.n_bulk);
         soa.mos_polarity.push(m.mos_type.sign());
         soa.mos_level.push(m.level);
+        let w_eff = mos.w.unwrap_or(m.w_default) * mos.m;
+        if let Some(adv_params) = m.adv.as_deref() {
+            if let Some(compiled) = crate::mos_models::MosAdvInstance::compile(
+                m.level,
+                m.mos_type.sign(),
+                w_eff,
+                l_drawn,
+                mc.leff,
+                mos.m,
+                mc.kp,
+                mc.vto,
+                mc.gamma,
+                mc.phi,
+                m.lambda,
+                m.process.tox,
+                m.process.uo,
+                m.process.nsub,
+                m.parasitics.ld.unwrap_or(0.0),
+                adv_params,
+                mc.temperature,
+            ) {
+                let idx = soa.mos_adv.len() as u32;
+                soa.mos_adv.push(compiled);
+                soa.mos_adv_idx.push(idx);
+            } else {
+                soa.mos_adv_idx.push(u32::MAX);
+            }
+        } else {
+            soa.mos_adv_idx.push(u32::MAX);
+        }
         if mc.phi <= 0.0 {
             return Err(SimError::TopologyError(format!(
                 "MOSFET `{}`: surface potential PHI={:.4} V at {:.2} K is not positive",
@@ -1647,6 +2025,466 @@ pub fn compile_netlist(netlist: &Netlist) -> SimResult<CompiledTopology> {
                 rhs_stamps.push((other - 1, mc.rhs_buf_idx[k], 1.0));
             }
         }
+    }
+
+    // 8c. BJTs (SPICE3 Gummel-Poon NPN/PNP)
+    for mut q in bjt_compiled {
+        q.g_be_idx = soa.cond_buf.len() as u32;
+        soa.cond_buf.push(0.0);
+        q.g_bc_idx = soa.cond_buf.len() as u32;
+        soa.cond_buf.push(0.0);
+        q.g_mf_idx = soa.cond_buf.len() as u32;
+        soa.cond_buf.push(0.0);
+        q.g_mr_idx = soa.cond_buf.len() as u32;
+        soa.cond_buf.push(0.0);
+        q.i_be_idx = soa.rhs_buf.len() as u32;
+        soa.rhs_buf.push(0.0);
+        q.i_bc_idx = soa.rhs_buf.len() as u32;
+        soa.rhs_buf.push(0.0);
+        q.i_ct_idx = soa.rhs_buf.len() as u32;
+        soa.rhs_buf.push(0.0);
+
+        add_2pin_conductance(q.base, q.emitter, q.g_be_idx, false, &mut matrix_stamps);
+        add_2pin_conductance(q.base, q.collector, q.g_bc_idx, false, &mut matrix_stamps);
+        // g_mf: c -> e controlled by (b - e)
+        for (row, r_sgn) in [(q.collector, 1.0), (q.emitter, -1.0)] {
+            if row > 0 {
+                if q.base > 0 {
+                    matrix_stamps.push((row - 1, q.base - 1, q.g_mf_idx, r_sgn, false));
+                }
+                if q.emitter > 0 {
+                    matrix_stamps.push((row - 1, q.emitter - 1, q.g_mf_idx, -r_sgn, false));
+                }
+            }
+        }
+        // g_mr: c -> e controlled by (b - c)
+        for (row, r_sgn) in [(q.collector, 1.0), (q.emitter, -1.0)] {
+            if row > 0 {
+                if q.base > 0 {
+                    matrix_stamps.push((row - 1, q.base - 1, q.g_mr_idx, r_sgn, false));
+                }
+                if q.collector > 0 {
+                    matrix_stamps.push((row - 1, q.collector - 1, q.g_mr_idx, -r_sgn, false));
+                }
+            }
+        }
+        if q.base > 0 {
+            rhs_stamps.push((q.base - 1, q.i_be_idx, -1.0));
+            rhs_stamps.push((q.base - 1, q.i_bc_idx, -1.0));
+        }
+        if q.emitter > 0 {
+            rhs_stamps.push((q.emitter - 1, q.i_be_idx, 1.0));
+            rhs_stamps.push((q.emitter - 1, q.i_ct_idx, 1.0));
+        }
+        if q.collector > 0 {
+            rhs_stamps.push((q.collector - 1, q.i_bc_idx, 1.0));
+            rhs_stamps.push((q.collector - 1, q.i_ct_idx, -1.0));
+        }
+        ext.bjts.push(q);
+    }
+
+    // 8d. JFETs & Statz MESFETs
+    for mut f in fet_compiled {
+        f.g_gs_idx = soa.cond_buf.len() as u32;
+        soa.cond_buf.push(0.0);
+        f.g_gd_idx = soa.cond_buf.len() as u32;
+        soa.cond_buf.push(0.0);
+        f.g_ds_idx = soa.cond_buf.len() as u32;
+        soa.cond_buf.push(0.0);
+        f.g_m_idx = soa.cond_buf.len() as u32;
+        soa.cond_buf.push(0.0);
+        f.g_m_rev_idx = soa.cond_buf.len() as u32;
+        soa.cond_buf.push(0.0);
+        f.i_gs_idx = soa.rhs_buf.len() as u32;
+        soa.rhs_buf.push(0.0);
+        f.i_gd_idx = soa.rhs_buf.len() as u32;
+        soa.rhs_buf.push(0.0);
+        f.i_ds_idx = soa.rhs_buf.len() as u32;
+        soa.rhs_buf.push(0.0);
+
+        add_2pin_conductance(f.gate, f.source, f.g_gs_idx, false, &mut matrix_stamps);
+        add_2pin_conductance(f.gate, f.drain, f.g_gd_idx, false, &mut matrix_stamps);
+        add_2pin_conductance(f.drain, f.source, f.g_ds_idx, false, &mut matrix_stamps);
+        // Forward g_m: d -> s controlled by (g - s)
+        for (row, r_sgn) in [(f.drain, 1.0), (f.source, -1.0)] {
+            if row > 0 {
+                if f.gate > 0 {
+                    matrix_stamps.push((row - 1, f.gate - 1, f.g_m_idx, r_sgn, false));
+                }
+                if f.source > 0 {
+                    matrix_stamps.push((row - 1, f.source - 1, f.g_m_idx, -r_sgn, false));
+                }
+            }
+        }
+        // Reverse g_m: d -> s controlled by (g - d)
+        for (row, r_sgn) in [(f.drain, 1.0), (f.source, -1.0)] {
+            if row > 0 {
+                if f.gate > 0 {
+                    matrix_stamps.push((row - 1, f.gate - 1, f.g_m_rev_idx, r_sgn, false));
+                }
+                if f.drain > 0 {
+                    matrix_stamps.push((row - 1, f.drain - 1, f.g_m_rev_idx, -r_sgn, false));
+                }
+            }
+        }
+        if f.gate > 0 {
+            rhs_stamps.push((f.gate - 1, f.i_gs_idx, -1.0));
+            rhs_stamps.push((f.gate - 1, f.i_gd_idx, -1.0));
+        }
+        if f.source > 0 {
+            rhs_stamps.push((f.source - 1, f.i_gs_idx, 1.0));
+            rhs_stamps.push((f.source - 1, f.i_ds_idx, 1.0));
+        }
+        if f.drain > 0 {
+            rhs_stamps.push((f.drain - 1, f.i_gd_idx, 1.0));
+            rhs_stamps.push((f.drain - 1, f.i_ds_idx, -1.0));
+        }
+        ext.fets.push(f);
+    }
+
+    // 8e. Voltage- and Current-Controlled Switches (`S` / `W`)
+    for s in &netlist.switches {
+        let m = netlist
+            .switch_models
+            .get(&s.model)
+            .cloned()
+            .unwrap_or_default();
+        let g_sw_idx = soa.cond_buf.len() as u32;
+        soa.cond_buf.push(0.0);
+        let g_ctrl_idx = soa.cond_buf.len() as u32;
+        soa.cond_buf.push(0.0);
+        let rhs_idx = soa.rhs_buf.len() as u32;
+        soa.rhs_buf.push(0.0);
+        add_2pin_conductance(s.n_pos, s.n_neg, g_sw_idx, false, &mut matrix_stamps);
+        if m.hysteresis < 0.0 {
+            for (row, r_sgn) in [(s.n_pos, 1.0), (s.n_neg, -1.0)] {
+                if row > 0 {
+                    if s.nc_pos > 0 {
+                        matrix_stamps.push((row - 1, s.nc_pos - 1, g_ctrl_idx, r_sgn, false));
+                    }
+                    if s.nc_neg > 0 {
+                        matrix_stamps.push((row - 1, s.nc_neg - 1, g_ctrl_idx, -r_sgn, false));
+                    }
+                    rhs_stamps.push((row - 1, rhs_idx, -r_sgn));
+                }
+            }
+        }
+        ext.switches.push(SwitchDevice {
+            name: s.name.clone(),
+            n_pos: s.n_pos,
+            n_neg: s.n_neg,
+            control: SwitchControl::Voltage {
+                nc_pos: s.nc_pos,
+                nc_neg: s.nc_neg,
+            },
+            threshold: m.threshold,
+            hysteresis: m.hysteresis,
+            g_on: 1.0 / m.ron.max(1e-12),
+            g_off: 1.0 / m.roff.max(1e-12),
+            closed: s.init_on,
+            g_sw_idx,
+            g_ctrl_idx,
+            rhs_idx,
+        });
+    }
+    for w in &netlist.cswitches {
+        let m = netlist
+            .switch_models
+            .get(&w.model)
+            .cloned()
+            .unwrap_or_default();
+        let ctrl_br = vsrc_branch(&w.control)?;
+        let g_sw_idx = soa.cond_buf.len() as u32;
+        soa.cond_buf.push(0.0);
+        let g_ctrl_idx = soa.cond_buf.len() as u32;
+        soa.cond_buf.push(0.0);
+        let rhs_idx = soa.rhs_buf.len() as u32;
+        soa.rhs_buf.push(0.0);
+        add_2pin_conductance(w.n_pos, w.n_neg, g_sw_idx, false, &mut matrix_stamps);
+        if m.hysteresis < 0.0 {
+            for (row, r_sgn) in [(w.n_pos, 1.0), (w.n_neg, -1.0)] {
+                if row > 0 {
+                    matrix_stamps.push((row - 1, ctrl_br, g_ctrl_idx, r_sgn, false));
+                    rhs_stamps.push((row - 1, rhs_idx, -r_sgn));
+                }
+            }
+        }
+        ext.switches.push(SwitchDevice {
+            name: w.name.clone(),
+            n_pos: w.n_pos,
+            n_neg: w.n_neg,
+            control: SwitchControl::Current {
+                branch_idx: ctrl_br,
+            },
+            threshold: m.threshold,
+            hysteresis: m.hysteresis,
+            g_on: 1.0 / m.ron.max(1e-12),
+            g_off: 1.0 / m.roff.max(1e-12),
+            closed: w.init_on,
+            g_sw_idx,
+            g_ctrl_idx,
+            rhs_idx,
+        });
+    }
+
+    // 8f. Behavioral Sources (`B`: V=<expr> / I=<expr>)
+    for b in &netlist.behaviors {
+        let node_lookup = |name: &str| netlist.find_node(name);
+        let vsrc_lookup = |name: &str| {
+            netlist
+                .v_sources
+                .iter()
+                .position(|v| v.name.eq_ignore_ascii_case(name))
+                .map(|k| num_nodes + k)
+        };
+        let (expr, deps) =
+            compile_behavior_expr(&b.expr, &netlist.params, &node_lookup, &vsrc_lookup)?;
+        let mut cond_buf_idx = Vec::with_capacity(deps.len());
+        for _ in &deps {
+            cond_buf_idx.push(soa.cond_buf.len() as u32);
+            soa.cond_buf.push(0.0);
+        }
+        let rhs_buf_idx = soa.rhs_buf.len() as u32;
+        soa.rhs_buf.push(0.0);
+
+        if b.is_voltage {
+            let row = push_branch(&mut soa, &mut matrix_stamps, &b.name, b.n_pos, b.n_neg);
+            for (&dep_col, &c_idx) in deps.iter().zip(cond_buf_idx.iter()) {
+                matrix_stamps.push((row, dep_col, c_idx, -1.0, false));
+            }
+            rhs_stamps.push((row, rhs_buf_idx, 1.0));
+        } else {
+            for (&dep_col, &c_idx) in deps.iter().zip(cond_buf_idx.iter()) {
+                if b.n_pos > 0 {
+                    matrix_stamps.push((b.n_pos - 1, dep_col, c_idx, 1.0, false));
+                }
+                if b.n_neg > 0 {
+                    matrix_stamps.push((b.n_neg - 1, dep_col, c_idx, -1.0, false));
+                }
+            }
+            if b.n_pos > 0 {
+                rhs_stamps.push((b.n_pos - 1, rhs_buf_idx, -1.0));
+            }
+            if b.n_neg > 0 {
+                rhs_stamps.push((b.n_neg - 1, rhs_buf_idx, 1.0));
+            }
+            soa.ctl_current_nodes.push((b.n_pos, b.n_neg));
+        }
+        ext.behaviors.push(BehaviorSource {
+            name: b.name.clone(),
+            kind: if b.is_voltage {
+                BehaviorKind::Voltage
+            } else {
+                BehaviorKind::Current
+            },
+            n_pos: b.n_pos,
+            n_neg: b.n_neg,
+            dep_mna_idx: deps,
+            cond_buf_idx,
+            rhs_buf_idx,
+            expr,
+        });
+    }
+
+    // 8g. Lossless Transmission Lines (`T`: 2 port branches per line)
+    for tl in &netlist.tlines {
+        let br1 = br;
+        br += 1;
+        let br2 = br;
+        br += 1;
+        let one_idx = soa.cond_buf.len() as u32;
+        soa.cond_buf.push(1.0);
+        let dc_mode_idx = soa.cond_buf.len() as u32;
+        soa.cond_buf.push(1.0);
+        let tran_v_idx = soa.cond_buf.len() as u32;
+        soa.cond_buf.push(0.0);
+        let tran_z_idx = soa.cond_buf.len() as u32;
+        soa.cond_buf.push(0.0);
+        let rhs1_idx = soa.rhs_buf.len() as u32;
+        soa.rhs_buf.push(0.0);
+        let rhs2_idx = soa.rhs_buf.len() as u32;
+        soa.rhs_buf.push(0.0);
+
+        // KCL current incidence at port 1 and port 2
+        if tl.p1_pos > 0 {
+            matrix_stamps.push((tl.p1_pos - 1, br1, one_idx, 1.0, true));
+            // Row br1 always has +v1 in both DC and Tran
+            matrix_stamps.push((br1, tl.p1_pos - 1, one_idx, 1.0, true));
+        }
+        if tl.p1_neg > 0 {
+            matrix_stamps.push((tl.p1_neg - 1, br1, one_idx, -1.0, true));
+            matrix_stamps.push((br1, tl.p1_neg - 1, one_idx, -1.0, true));
+        }
+        if tl.p2_pos > 0 {
+            matrix_stamps.push((tl.p2_pos - 1, br2, one_idx, 1.0, true));
+            // DC Eq 1: -v2; Tran Eq 2: +v2
+            matrix_stamps.push((br1, tl.p2_pos - 1, dc_mode_idx, -1.0, false));
+            matrix_stamps.push((br2, tl.p2_pos - 1, tran_v_idx, 1.0, false));
+        }
+        if tl.p2_neg > 0 {
+            matrix_stamps.push((tl.p2_neg - 1, br2, one_idx, -1.0, true));
+            matrix_stamps.push((br1, tl.p2_neg - 1, dc_mode_idx, 1.0, false));
+            matrix_stamps.push((br2, tl.p2_neg - 1, tran_v_idx, -1.0, false));
+        }
+        // Tran Eq 1: -Z0*i1
+        matrix_stamps.push((br1, br1, tran_z_idx, -1.0, false));
+        // DC Eq 2: +i1 + i2; Tran Eq 2: -Z0*i2
+        matrix_stamps.push((br2, br1, dc_mode_idx, 1.0, false));
+        matrix_stamps.push((br2, br2, dc_mode_idx, 1.0, false));
+        matrix_stamps.push((br2, br2, tran_z_idx, -1.0, false));
+
+        rhs_stamps.push((br1, rhs1_idx, 1.0));
+        rhs_stamps.push((br2, rhs2_idx, 1.0));
+
+        soa.ctl_names.push(format!("{}#p1", tl.name));
+        soa.ctl_n_pos.push(tl.p1_pos);
+        soa.ctl_n_neg.push(tl.p1_neg);
+        soa.ctl_branch_idx.push(br1);
+        soa.ctl_names.push(format!("{}#p2", tl.name));
+        soa.ctl_n_pos.push(tl.p2_pos);
+        soa.ctl_n_neg.push(tl.p2_neg);
+        soa.ctl_branch_idx.push(br2);
+
+        ext.tlines.push(LosslessTline {
+            name: tl.name.clone(),
+            p1_pos: tl.p1_pos,
+            p1_neg: tl.p1_neg,
+            p2_pos: tl.p2_pos,
+            p2_neg: tl.p2_neg,
+            br1,
+            br2,
+            z0: tl.z0,
+            td: tl.td,
+            dc_mode_idx,
+            tran_v_idx,
+            tran_z_idx,
+            rhs1_idx,
+            rhs2_idx,
+            history: Vec::new(),
+        });
+    }
+
+    // 8h. Lossy Transmission Lines (`O` / `LTRA`: 2 port branches per RLC/RLGC line)
+    for (o, m) in rlc_ltras {
+        let br1 = br;
+        br += 1;
+        let br2 = br;
+        br += 1;
+        let one_idx = soa.cond_buf.len() as u32;
+        soa.cond_buf.push(1.0);
+        let alloc_c = |soa: &mut DeviceSoaBuffer| -> u32 {
+            let idx = soa.cond_buf.len() as u32;
+            soa.cond_buf.push(0.0);
+            idx
+        };
+        let eq1_v1_idx = alloc_c(&mut soa);
+        let eq1_v2_idx = alloc_c(&mut soa);
+        let eq1_i1_idx = alloc_c(&mut soa);
+        let eq1_i2_idx = alloc_c(&mut soa);
+        let eq2_v1_idx = alloc_c(&mut soa);
+        let eq2_v2_idx = alloc_c(&mut soa);
+        let eq2_i1_idx = alloc_c(&mut soa);
+        let eq2_i2_idx = alloc_c(&mut soa);
+        let rhs1_idx = soa.rhs_buf.len() as u32;
+        soa.rhs_buf.push(0.0);
+        let rhs2_idx = soa.rhs_buf.len() as u32;
+        soa.rhs_buf.push(0.0);
+
+        // KCL current incidence
+        if o.p1_pos > 0 {
+            matrix_stamps.push((o.p1_pos - 1, br1, one_idx, 1.0, true));
+            matrix_stamps.push((br1, o.p1_pos - 1, eq1_v1_idx, 1.0, false));
+            matrix_stamps.push((br2, o.p1_pos - 1, eq2_v1_idx, 1.0, false));
+        }
+        if o.p1_neg > 0 {
+            matrix_stamps.push((o.p1_neg - 1, br1, one_idx, -1.0, true));
+            matrix_stamps.push((br1, o.p1_neg - 1, eq1_v1_idx, -1.0, false));
+            matrix_stamps.push((br2, o.p1_neg - 1, eq2_v1_idx, -1.0, false));
+        }
+        if o.p2_pos > 0 {
+            matrix_stamps.push((o.p2_pos - 1, br2, one_idx, 1.0, true));
+            matrix_stamps.push((br1, o.p2_pos - 1, eq1_v2_idx, 1.0, false));
+            matrix_stamps.push((br2, o.p2_pos - 1, eq2_v2_idx, 1.0, false));
+        }
+        if o.p2_neg > 0 {
+            matrix_stamps.push((o.p2_neg - 1, br2, one_idx, -1.0, true));
+            matrix_stamps.push((br1, o.p2_neg - 1, eq1_v2_idx, -1.0, false));
+            matrix_stamps.push((br2, o.p2_neg - 1, eq2_v2_idx, -1.0, false));
+        }
+        matrix_stamps.push((br1, br1, eq1_i1_idx, 1.0, false));
+        matrix_stamps.push((br1, br2, eq1_i2_idx, 1.0, false));
+        matrix_stamps.push((br2, br1, eq2_i1_idx, 1.0, false));
+        matrix_stamps.push((br2, br2, eq2_i2_idx, 1.0, false));
+        rhs_stamps.push((br1, rhs1_idx, 1.0));
+        rhs_stamps.push((br2, rhs2_idx, 1.0));
+
+        soa.ctl_names.push(format!("{}#p1", o.name));
+        soa.ctl_n_pos.push(o.p1_pos);
+        soa.ctl_n_neg.push(o.p1_neg);
+        soa.ctl_branch_idx.push(br1);
+        soa.ctl_names.push(format!("{}#p2", o.name));
+        soa.ctl_n_pos.push(o.p2_pos);
+        soa.ctl_n_neg.push(o.p2_neg);
+        soa.ctl_branch_idx.push(br2);
+
+        let y0 = (m.c / m.l).sqrt();
+        let td = m.len * (m.l * m.c).sqrt();
+        let alpha = 0.5 * (m.r / m.l + m.g / m.c);
+        let beta = 0.5 * (m.r / m.l - m.g / m.c);
+        ext.ltra.push(LossyTline {
+            name: o.name.clone(),
+            p1_pos: o.p1_pos,
+            p1_neg: o.p1_neg,
+            p2_pos: o.p2_pos,
+            p2_neg: o.p2_neg,
+            br1,
+            br2,
+            r: m.r,
+            l: m.l,
+            c: m.c,
+            g: m.g,
+            len: m.len,
+            y0,
+            td,
+            alpha,
+            beta,
+            eq1_v1_idx,
+            eq1_v2_idx,
+            eq1_i1_idx,
+            eq1_i2_idx,
+            eq2_v1_idx,
+            eq2_v2_idx,
+            eq2_i1_idx,
+            eq2_i2_idx,
+            rhs1_idx,
+            rhs2_idx,
+            dc_state: [0.0; 4],
+            history: Vec::new(),
+        });
+    }
+
+    // 8i. Live OpenVAF OSDI Devices (`N...` / OSDI-mapped `M...`)
+    for mut dev in osdi_compiled {
+        for (j, &(n1, n2)) in dev.jac_nodes.iter().enumerate() {
+            let r_mna = dev.node_mna[n1];
+            let c_mna = dev.node_mna[n2];
+            if r_mna > 0 && c_mna > 0 {
+                let c_idx = soa.cond_buf.len() as u32;
+                soa.cond_buf.push(0.0);
+                dev.jac_cond_idx[j] = c_idx;
+                matrix_stamps.push((r_mna - 1, c_mna - 1, c_idx, 1.0, false));
+            }
+        }
+        for (k, &mna) in dev.node_mna.iter().enumerate() {
+            if mna > 0 {
+                let r_idx = soa.rhs_buf.len() as u32;
+                soa.rhs_buf.push(0.0);
+                dev.node_rhs_idx[k] = r_idx;
+                // OSDI `load_spice_rhs_dc` computes `+(J * x - f(x))`, matching RHS directly with +1.0.
+                rhs_stamps.push((mna - 1, r_idx, 1.0));
+            }
+        }
+        ext.osdi.push(dev);
     }
 
     // 9. `.ic` node clamps: a conductance to ground plus a Norton current, both zero until the transient start

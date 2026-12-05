@@ -200,6 +200,24 @@ impl RawOut {
         self.write_us += t0.elapsed().as_secs_f64() * 1e6;
     }
 
+    /// Writes one complex plot (`.ac`): `rows[point][var] = (re, im)`, with `axis` as variable 0.
+    pub fn write_complex_plot(
+        &mut self,
+        title: &str,
+        plotname: &str,
+        vars: &[Var],
+        axis: &[f64],
+        rows: &[Vec<(f64, f64)>],
+    ) {
+        let t0 = Instant::now();
+        if let Some(w) = self.writer() {
+            if let Err(e) = rawfile::write_complex_rows(w, title, plotname, vars, axis, rows) {
+                self.fail(e);
+            }
+        }
+        self.write_us += t0.elapsed().as_secs_f64() * 1e6;
+    }
+
     /// A sink writing the rows of one `.tran` analysis as a `Transient Analysis` plot: `vars` lists `time` and the
     /// written unknowns, `cols` their indices in the MNA solution (all of them unless device-internal nodes exist).
     /// Call [`RawTranSink::finish`] when the analysis succeeded.

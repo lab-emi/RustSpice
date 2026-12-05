@@ -2114,7 +2114,12 @@ fn run_teeth(
         }
     }
     let kinds = detect_kinds(&case.deck);
-    let sc = teeth::scan(&case.deck, kinds.contains(&rawfile::PlotKind::Tran));
+    let sc = teeth::scan(
+        &case.deck,
+        kinds.contains(&rawfile::PlotKind::Tran)
+            || kinds.contains(&rawfile::PlotKind::Ac)
+            || kinds.contains(&rawfile::PlotKind::Noise),
+    );
     if sc.candidates.is_empty() {
         let why = sc.skipped_summary();
         return TeethResult::skipped(
@@ -2986,15 +2991,7 @@ pub fn build_slower(cases: &[CaseResult]) -> (Vec<SlowerCase>, Vec<String>) {
 // ---------------------------------------------------------------------------------------------------------
 
 fn cpu_model() -> String {
-    std::fs::read_to_string("/proc/cpuinfo")
-        .ok()
-        .and_then(|s| {
-            s.lines()
-                .find(|l| l.starts_with("model name"))
-                .and_then(|l| l.split_once(':'))
-                .map(|(_, v)| v.trim().to_string())
-        })
-        .unwrap_or_else(|| "unknown cpu".to_string())
+    legacy::cpu_model()
 }
 
 fn git_info(dir: &Path) -> (Option<String>, Option<bool>) {
@@ -4340,8 +4337,8 @@ mod tests {
     fn a_rustspice_exit_without_output_or_message_is_never_a_refusal() {
         let t = TmpDir::new("rs-anomaly").unwrap();
         for (exe, needle) in [
-            ("/bin/true", "exited 0 but wrote no rawfile"),
-            ("/bin/false", "empty stderr"),
+            ("true", "exited 0 but wrote no rawfile"),
+            ("false", "empty stderr"),
         ] {
             let mut ctx = test_ctx(t.path(), exe);
             let c = one_case(

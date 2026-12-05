@@ -6,7 +6,8 @@
   <strong>Clean-room, differentiable SPICE circuit simulation and discrete adjoint sensitivity analysis in Rust.</strong><br>
   <a href="https://lab-emi.github.io/RustEDA/modules/rustspice/">Documentation</a> ·
   <a href="https://github.com/lab-emi/RustEDA">RustEDA Suite</a> ·
-  <a href="https://lab-emi.github.io/RustEDA/benchmarks/">Benchmarks</a> ·
+  <a href="docs/benchmark_report.md">Benchmarks vs ngspice-47</a> ·
+  <a href="docs/ozaki_gpu_acceleration.md">Ozaki-II Metal GPU</a> ·
   <a href="docs/development-status.md">Development Status</a> ·
   <a href="LICENSE">Apache-2.0</a>
 </p>
@@ -18,23 +19,25 @@
 
 ## Why RustSpice
 
-RustSpice compiles SPICE netlists (`.op`, `.dc`, `.tran`) into contiguous **Structure-of-Arrays (SoA)** device kernels and **topology-specialized sparse LU solvers**, running **4.1–7.0× faster than ngspice-45** at half the memory while computing exact **1× `LᵀUᵀ` discrete adjoint gradients** (`∂V/∂θ`) for analog sizing and AI-in-the-loop optimization.
+RustSpice compiles SPICE netlists (`.op`, `.dc`, `.tran`, `.ac`, `.noise`) into contiguous **Structure-of-Arrays (SoA)** device kernels and **topology-specialized sparse LU solvers** (`Cranelift` JIT + KLU-class `CircuitSparseLu` + `FaerSupernodal`), running **1.47×–11.5× faster end-to-end than ngspice-47 (SPARSE 1.3 & KLU)** across **all 69 / 69 timed performance cases** — including 10k-MOSFET inverter arrays, 13.8k-MOSFET 6T SRAM transients, 3D resistor meshes, and 100k-device SoA arrays — while passing **874 / 874** judgeable cases in the 951-case differential accuracy corpus (**0 known gaps, 0 failures**), loading live **OpenVAF OSDI v0.3/v0.4** Verilog-A compact models, and computing exact **1× `LᵀUᵀ` discrete adjoint gradients** (`∂V/∂θ`).
 
-| Benchmark (receipt-backed) | RustSpice | Reference (`ngspice-45 / 47`) | RustSpice delta |
+| Benchmark & Verification Suite (2026-12-05 unless noted) | RustSpice | Reference (`ngspice-47` SPARSE / KLU) | Delta / Verdict |
 | --- | ---: | ---: | --- |
-| **Extracted Ibex RC decks** (10 decks, 173–5,614 unknowns) | **4.1–7.0× faster** | Faster ngspice-45 solver | **1.4–2.1× less peak RSS** |
-| **Transient accuracy** (same 10 RC decks, nominal grid) | **10 / 10 PASS** | Tight reference | **Closer than default ngspice in 10/10** (6/10 own grid) |
-| **Broad ngspice-47 accuracy suite** (951 decks) | **857 PASS, 0 FAIL** | ngspice-47 | **16 documented gaps, 77 info, 1 unverified** |
-| **Robustness fuzzing** | **400 random + 200 hostile** | — | **Explicit resource caps, zero panics** |
-
-Receipts and session notes live in [Benchmark Report](docs/benchmark_report.md), [GPU Batch Report](docs/gpu_batch_report.md), and [RustEDA Benchmarks](https://lab-emi.github.io/RustEDA/benchmarks/).
+| **951-case differential suite (`--teeth`)** | **874 PASS, 0 FAIL** | Tight `ngspice-47` + `f64` oracles | **0 known gaps, 77 info, 0 blunt (`720/720` sharp)** |
+| **Fuzzing & hostile robustness** (`--seed 2`) | **400 fuzz + 200 mutants** | `ngspice-47` | **400/400 PASS, 200/200 clean (`0` panics)** |
+| **71-case performance suite** (Apple M6, 5 reps) | **69 / 69 timed faster e2e** | Faster of SPARSE 1.3 / KLU | **1.91×–11.5× e2e (`0` losses)**; `O(1)` 2.3 MiB streaming RSS |
+| **Large 2D nonlinear arrays** (`CircuitKlu`, 5 reps) | **414 ms** (10k MOS) / **469 ms** (13.8k SRAM) | `ngspice-47` KLU (`610 ms` / `1.17 s`) | **1.47×–2.49× faster e2e**, lower RSS (`83.4` vs `96.3 MiB`) |
+| **6-family `bench-ngspice` (b1–b6)** (Apple M6, 7 reps) | **1.03×–4.69× e2e** | Faster of SPARSE 1.3 / KLU | **4.69×** vs `.sens` (**49.2×** vs FD loop); **1–8 orders tighter** |
+| **Batched DC corners (`bench-batch`)** (Apple M6, 12T) | **356k diode / 156k CMOS corners/s** | `cpu_ref` vs `CPU batch API` | **0 re-solves**, max rel diff `1.6e-14`–`1.7e-9` |
+| **ETH Ozaki-II Metal GPU FP64 (`bench-ozaki`)** (Apple M6) | **298.6 GFLOP/s** ($n = 4096$) | CPU 1T/12T `faer` FP64 | **4.89×** vs 1T CPU (`1.51e-15` rel. err) on zero-FP64 GPU |
+| **Extracted Ibex RC decks** (2026-11-13 Xeon, 10 decks) | **4.14×–7.02× e2e** | Faster `ngspice-45` solver | **10/10 PASS**, **1.4–2.1× less peak RSS** |
 
 ## Core Capabilities
 
-- **Zero-copy strict SPICE parser & SSA device IR**: Parses standard `.op` / `.dc` / `.tran` decks with expressions, `.include`, and explicit memory/time caps; lowers `#[spice_device]` models with auto-differentiated analytical Jacobians.
-- **SoA SIMD + Cranelift JIT sparse LU**: Conflict-free gather tables (`CscGatherTable`), deterministic `f64` residual verification, adaptive transient integration with breakpoint tracking, and topology-specialized unrolled LU factorization.
-- **Single-pass discrete adjoint sensitivities**: Computes exact parameter gradients `∂V/∂θ` via one `LᵀUᵀ` back-solve for circuit sizing, with optional zero-copy DLPack / Python bridge (`rustspice-py`) kept outside core Rust crates.
-- **Platform-native backends**: Deterministic pure-Rust `cpu_ref` first, plus optional native CUDA (SIMT / Tile) and Apple Metal (`df64`) batch DC kernels validated against `cpu_ref`.
+- **Full SPICE frontend, built-in compact devices & live OpenVAF OSDI**: Parses `.op`/`.dc`/`.tran`/`.ac`/`.noise` with `.if`/`.elseif`/`.else`/`.endif`, `.param`/`.func`, `.include`/`.lib`, `.subckt PARAMS`, `.temp`/`tc1`/`tc2`, `.ic`/`uic`, `.nodeset`, `.osdi`/`.control pre_osdi`, waveforms/breakpoints, and `ResourceLimits`. Evaluates `R`/`C`/`L`/`K`, `V`/`I`/`E`/`F`/`G`/`H` (`POLY(1)`), behavioral `B` (forward-mode AD), switches `S`/`W`, lossless/lossy transmission lines `T`/`O`, extended diodes, BJT Gummel-Poon (`Q`), JFET (`J`), Statz MESFET (`Z`), MOSFET `LEVEL=1, 2, 3, 4 (BSIM1), 6 (Sakurai-Newton)`, plus dynamic **OpenVAF OSDI v0.3/v0.4** Verilog-A `.osdi` compact models (`--osdi`, verified to `3.25e-19 A` vs `ngspice-47`).
+- **Four-tier adaptive sparse LU + SoA SIMD**: 64-byte aligned `DeviceSoaBuffer`, conflict-free `CscGatherTable`, `CraneliftTopologyJit` (`x86_64`/`AArch64`), clean-room KLU-class **`CircuitSparseLu`** (Kuhn/MC21 transversal + Tarjan BTF + per-block AMD + Gilbert-Peierls LU + zero-allocation `refactor_block`), `FaerSupernodal` for dense-front 3D grids, adaptive LTE `.tran` (`BE -> BE -> BDF-2 -> Trapezoidal`), complex `.ac` & adjoint `.noise` ($Y(j\omega)^T \lambda = e_{\text{out}}$), and `O(1)` streaming rawfiles.
+- **Single-pass discrete adjoint sensitivities**: Computes exact DC parameter gradients `∂V/∂θ` (`9.33e-15` scale-normalized vs dense `f64` oracle; `1.2e-10`–`4.3e-10` vs 50-digit mpmath) via one `LᵀUᵀ` back-solve, with optional `PyO3` / `DLPack` adapter crate (`rustspice-py`) kept outside core Rust crates.
+- **Hardware GPU acceleration**: Optional NVIDIA `cuda-oxide` FP64 batched DC kernel (`rustspice-backend-cuda-simt::batch`, deterministic `cpu_ref` twin) plus a live **Apple Silicon Metal GPU ETH Ozaki-II** engine (`rustspice-backend-metal::{ozaki, metal_gpu}`) delivering machine-precision FP64 DGEMM & Complex 3M ZGEMM on zero-FP64 Apple GPUs via `MPS` FP16→FP32 and GPU `U192→FP64` CRT shaders.
 
 ## Quick Start
 
@@ -42,19 +45,26 @@ Receipts and session notes live in [Benchmark Report](docs/benchmark_report.md),
 # Build the CLI (or via superproject: ./dev build RustSpice --release)
 cargo build --release -p rustspice-cli
 
-# Run a CMOS ring oscillator transient simulation
+# Run a 5-stage CMOS inverter chain transient simulation (or load a Verilog-A .osdi model via --osdi)
 target/release/rustspice run examples/cmos_ring_oscillator.sp --backend cpu
 
 # Compute discrete adjoint sensitivities
 target/release/rustspice adjoint examples/cmos_ring_oscillator.sp --target-node out
+
+# Verify accuracy & benchmark against local ngspice-47 and Apple Metal GPU Ozaki-II
+target/release/rustspice bench-suite --no-timing --no-fuzz --scale small --teeth
+target/release/rustspice bench-ngspice --reps 7 --output .work/benchmark-report.md
+target/release/rustspice bench-ozaki --reps 5
 ```
 
-See [Architecture](docs/architecture.md), [Benchmark Report](docs/benchmark_report.md), and [GPU Batch Report](docs/gpu_batch_report.md).
+See [Architecture](docs/architecture.md), [Benchmark Report](docs/benchmark_report.md), [GPU Batch Report](docs/gpu_batch_report.md), [Ozaki-II Metal GPU Study](docs/ozaki_gpu_acceleration.md), and [Development Status](docs/development-status.md).
 
 ## Scope & Current Limits
 
-- **Device models**: Supports resistors, capacitors, inductors, independent/controlled sources, diodes, and Level-1 MOS. BJT, JFET, MESFET, BSIM4, and IHP PSP103 compact models are not yet supported (so Ibex comparisons cover extracted RC networks, not full transistor-level Ibex).
-- **Session scope**: Some single-host RC medians in the 2026-11-13 campaign carried `noisy` flags; detailed session metadata is retained in [Development Status](docs/development-status.md).
+- **Compact foundry models**: Built-in BSIM3/BSIM4/PSP103 (`LEVEL=8/14/49/54`) remain refused loudly unless provided as compiled Verilog-A `.osdi` libraries via `.osdi` / `--osdi`; full transistor-level Ibex PDK qualification over OSDI has not yet been run.
+- **Analyses**: `.op`, `.dc`, `.tran`, `.ac`, `.noise`, and DC discrete adjoints are supported. `.tf`, `.pz`, `.disto`, `.sens`, and `.step` remain refused loudly.
+- **Remaining performance trade-offs**: `b4_cmos_100` runs **1.03×** e2e (`0.78×` like-for-like analysis vs `ngspice-47` SPARSE) because tighter LTE tolerances take more internal steps (`5.2×` lower waveform error).
+- **GPU maturity**: Real GPU kernels run in `rustspice-backend-cuda-simt::batch` (NVIDIA CUDA FP64 batched DC) and `rustspice-backend-metal` (Apple Silicon Metal Ozaki-II FP64 DGEMM/ZGEMM); wiring Ozaki-II into 3D Schur-complement / BEM solvers, CUDA-Tile execution, and WebGPU browser dispatch remain future work.
 - **Core independence**: `rustspice-core` and `rustspice-solver` never depend on Python or PyTorch (`rustspice-py` is a separate optional adapter crate).
 
 ## License

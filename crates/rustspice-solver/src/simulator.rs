@@ -7,10 +7,11 @@ use rustspice_backend_cpu::{
     BatchCircuitInput, BatchCircuitOutput, BatchCpuExecutor, CpuSimdBackend,
 };
 use rustspice_core::{
-    compile_netlist, parse_netlist, parse_netlist_with_limits, CompiledTopology, ComputeBackend,
-    DcSweep, Netlist, ResourceLimits, SimError, SimResult,
+    compile_netlist, parse_netlist, parse_netlist_with_limits, AcSweepType, CompiledTopology,
+    ComputeBackend, DcSweep, Netlist, ResourceLimits, SimError, SimResult,
 };
 
+use crate::ac::{solve_ac_sweep, solve_noise_analysis, AcResult, NoiseResult};
 use crate::adjoint::{AdjointGradientResult, AdjointSensitivityEngine, ParameterGradSpec};
 use crate::linear::AdaptiveSparseSolver;
 use crate::nonlinear::{DcOpResult, DcSweepResult, NonlinearSolver, NrOptions};
@@ -294,6 +295,59 @@ impl Simulator {
             spec,
             &self.netlist.initial_conditions,
             sink,
+        )
+    }
+
+    /// Runs a small-signal AC frequency sweep (`.ac`).
+    pub fn run_ac(
+        &mut self,
+        sweep: AcSweepType,
+        points: usize,
+        fstart: f64,
+        fstop: f64,
+    ) -> SimResult<AcResult> {
+        solve_ac_sweep(
+            &mut self.topology,
+            self.backend.as_ref(),
+            &mut self.linear_solver,
+            &mut self.nonlinear_solver,
+            sweep,
+            points,
+            fstart,
+            fstop,
+        )
+    }
+
+    /// Runs a small-signal Noise spectral density and integrated RMS noise analysis (`.noise`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn run_noise(
+        &mut self,
+        out_pos: usize,
+        out_neg: usize,
+        input_src: &str,
+        sweep: AcSweepType,
+        points: usize,
+        fstart: f64,
+        fstop: f64,
+    ) -> SimResult<NoiseResult> {
+        let temp_k = self
+            .netlist
+            .temp
+            .unwrap_or(rustspice_core::temperature::DEFAULT_TEMP_C)
+            + rustspice_core::temperature::KELVIN;
+        solve_noise_analysis(
+            &mut self.topology,
+            self.backend.as_ref(),
+            &mut self.linear_solver,
+            &mut self.nonlinear_solver,
+            out_pos,
+            out_neg,
+            input_src,
+            sweep,
+            points,
+            fstart,
+            fstop,
+            temp_k,
         )
     }
 
