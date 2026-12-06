@@ -73,12 +73,12 @@ Examples:
   rustspice bench-ozaki --device gpu --reps 3"
 )]
 struct Cli {
-    /// Compute accelerator (`cpu` default, `gpu`, `auto`, `metal`, `cuda`).
+    /// Compute accelerator (`auto` default, `cpu`, `gpu`, `metal`, `cuda`).
     #[arg(
         long,
         global = true,
         value_enum,
-        default_value_t = DeviceArg::Cpu,
+        default_value_t = DeviceArg::Auto,
         env = DEVICE_ENV_VAR
     )]
     device: DeviceArg,
@@ -522,10 +522,11 @@ fn run_bench_ozaki(
     {
         let use_gpu = device != DeviceChoice::Cpu;
         let gpu = if use_gpu {
-            Some(
-                rustspice_backend_metal::metal_gpu::MetalOzakiGpu::new()
-                    .map_err(|e| format!("Metal GPU init failed: {e}"))?,
-            )
+            match rustspice_backend_metal::metal_gpu::MetalOzakiGpu::new() {
+                Ok(g) => Some(g),
+                Err(_) if device.allows_cpu_fallback() => None,
+                Err(e) => return Err(format!("Metal GPU init failed: {e}").into()),
+            }
         } else {
             None
         };
