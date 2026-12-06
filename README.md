@@ -3,12 +3,13 @@
 </p>
 
 <p align="center">
-  <strong>Clean-room, differentiable SPICE circuit simulation and discrete adjoint sensitivity analysis in Rust.</strong><br>
+  <strong>Clean-room, differentiable pure-Rust SPICE circuit simulator with live 3-PDK OpenVAF OSDI compact models, KLU-class sparse LU, discrete adjoints &amp; Apple Metal FP64 (ngspice alternative).</strong><br>
+  1.47×–11.5× faster than ngspice-47 (69/69 perf cases, 0 losses) · 22/22 live 3-PDK foundry OSDI fixtures (≤ 0.089% err, 1.71×–6.05× faster) · 874/874 PASS<br><br>
   <a href="https://lab-emi.github.io/RustEDA/modules/rustspice/">Documentation</a> ·
   <a href="https://github.com/lab-emi/RustEDA">RustEDA Suite</a> ·
   <a href="docs/benchmark_report.md">Benchmarks vs ngspice-47</a> ·
+  <a href="docs/foundry-qualification.md">3-PDK Foundry OSDI</a> ·
   <a href="docs/ozaki_gpu_acceleration.md">Ozaki-II Metal GPU</a> ·
-  <a href="docs/development-status.md">Development Status</a> ·
   <a href="LICENSE">Apache-2.0</a>
 </p>
 
@@ -23,6 +24,7 @@ RustSpice compiles SPICE netlists (`.op`, `.dc`, `.tran`, `.ac`, `.noise`) into 
 
 | Benchmark & Verification Suite (2026-12-05 unless noted) | RustSpice | Reference (`ngspice-47` SPARSE / KLU) | Delta / Verdict |
 | --- | ---: | ---: | --- |
+| **3-PDK Foundry OpenVAF OSDI (Phase 9A)** | **22 / 22 PASS** (bit-exact) | `ngspice-47` KLU + OSDI | **`≤ 0.089%`** err (PSP103/BSIM4/BSIM3), **1.71×–6.05× faster** (64b SRAM) |
 | **951-case differential suite (`--teeth`)** | **874 PASS, 0 FAIL** | Tight `ngspice-47` + `f64` oracles | **0 known gaps, 77 info, 0 blunt (`720/720` sharp)** |
 | **Fuzzing & hostile robustness** (`--seed 2`) | **400 fuzz + 200 mutants** | `ngspice-47` | **400/400 PASS, 200/200 clean (`0` panics)** |
 | **71-case performance suite** (Apple M6, 5 reps) | **69 / 69 timed faster e2e** | Faster of SPARSE 1.3 / KLU | **1.91×–11.5× e2e (`0` losses)**; `O(1)` 2.3 MiB streaming RSS |
@@ -61,7 +63,7 @@ See [Architecture](docs/architecture.md), [Benchmark Report](docs/benchmark_repo
 
 ## Scope & Current Limits
 
-- **Compact foundry models**: Built-in BSIM3/BSIM4/PSP103 (`LEVEL=8/14/49/54`) remain refused loudly unless provided as compiled Verilog-A `.osdi` libraries via `.osdi` / `--osdi`; full transistor-level Ibex PDK qualification over OSDI has not yet been run.
+- **Compact foundry models**: Live **OpenVAF OSDI v0.3/v0.4** Verilog-A models are now qualified across all three open PDKs (**22/22** fixtures covering IHP SG13G2 **PSP103** `≤ 0.043%`, SKY130A **BSIM4** `≤ 0.089%`, and GF180MCU D **BSIM4/BSIM3** `≤ 0.023%` at `1.71×–6.05×` speedup vs `ngspice-47`, powering `RustSRAM` 3-corner Liberty characterization; see [Foundry Qualification](docs/foundry-qualification.md)). Built-in non-OSDI `LEVEL=8/14/49/54` remain refused loudly unless provided as `.osdi` libraries.
 - **Analyses**: `.op`, `.dc`, `.tran`, `.ac`, `.noise`, and DC discrete adjoints are supported. `.tf`, `.pz`, `.disto`, `.sens`, and `.step` remain refused loudly.
 - **Remaining performance trade-offs**: `b4_cmos_100` runs **1.03×** e2e (`0.78×` like-for-like analysis vs `ngspice-47` SPARSE) because tighter LTE tolerances take more internal steps (`5.2×` lower waveform error).
 - **GPU maturity**: Real GPU kernels run in `rustspice-backend-cuda-simt::batch` (NVIDIA CUDA FP64 batched DC) and `rustspice-backend-metal` (Apple Silicon Metal Ozaki-II FP64 DGEMM/ZGEMM); wiring Ozaki-II into 3D Schur-complement / BEM solvers, CUDA-Tile execution, and WebGPU browser dispatch remain future work.
