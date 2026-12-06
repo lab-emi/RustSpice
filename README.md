@@ -30,8 +30,8 @@ RustSpice compiles SPICE netlists (`.op`, `.dc`, `.tran`, `.ac`, `.noise`) into 
 | **71-case performance suite** (Apple M6, 5 reps) | **69 / 69 timed faster e2e** | Faster of SPARSE 1.3 / KLU | **1.91×–11.5× e2e (`0` losses)**; `O(1)` 2.3 MiB streaming RSS |
 | **Large 2D nonlinear arrays** (`CircuitKlu`, 5 reps) | **414 ms** (10k MOS) / **469 ms** (13.8k SRAM) | `ngspice-47` KLU (`610 ms` / `1.17 s`) | **1.47×–2.49× faster e2e**, lower RSS (`83.4` vs `96.3 MiB`) |
 | **6-family `bench-ngspice` (b1–b6)** (Apple M6, 7 reps) | **1.03×–4.69× e2e** | Faster of SPARSE 1.3 / KLU | **4.69×** vs `.sens` (**49.2×** vs FD loop); **1–8 orders tighter** |
-| **Batched DC corners (`bench-batch`)** (Apple M6, 12T) | **356k diode / 156k CMOS corners/s** | `cpu_ref` vs `CPU batch API` | **0 re-solves**, max rel diff `1.6e-14`–`1.7e-9` |
-| **ETH Ozaki-II Metal GPU FP64 (`bench-ozaki`)** (Apple M6) | **298.6 GFLOP/s** ($n = 4096$) | CPU 1T/12T `faer` FP64 | **4.89×** vs 1T CPU (`1.51e-15` rel. err) on zero-FP64 GPU |
+| **Batched DC corners (`bench-batch`)** (Apple M6 Metal DF64) | **1.56M diode corners/s** (`84.1 ms` / 131k) | `222 ms` (12T `cpu_ref`) / `420 ms` (API) | **2.64× vs 12T · 4.99× vs API**, `0` fallbacks (`8.9e-15–1.2e-12`) |
+| **ETH Ozaki-II Metal GPU FP64 (`bench-ozaki`)** (Apple M6) | **672.0 GFLOP/s** (`204.5 ms`, $n = 4096$) | `370.0 ms` (12T) / `2,183 ms` (1T) `faer` | **1.81× vs 12T · 10.67× vs 1T** (`1.51e-15` rel. err) on zero-FP64 GPU |
 | **Extracted Ibex RC decks** (2026-11-13 Xeon, 10 decks) | **4.14×–7.02× e2e** | Faster `ngspice-45` solver | **10/10 PASS**, **1.4–2.1× less peak RSS** |
 
 ## Core Capabilities
@@ -39,7 +39,7 @@ RustSpice compiles SPICE netlists (`.op`, `.dc`, `.tran`, `.ac`, `.noise`) into 
 - **Full SPICE frontend, built-in compact devices & live OpenVAF OSDI**: Parses `.op`/`.dc`/`.tran`/`.ac`/`.noise` with `.if`/`.elseif`/`.else`/`.endif`, `.param`/`.func`, `.include`/`.lib`, `.subckt PARAMS`, `.temp`/`tc1`/`tc2`, `.ic`/`uic`, `.nodeset`, `.osdi`/`.control pre_osdi`, waveforms/breakpoints, and `ResourceLimits`. Evaluates `R`/`C`/`L`/`K`, `V`/`I`/`E`/`F`/`G`/`H` (`POLY(1)`), behavioral `B` (forward-mode AD), switches `S`/`W`, lossless/lossy transmission lines `T`/`O`, extended diodes, BJT Gummel-Poon (`Q`), JFET (`J`), Statz MESFET (`Z`), MOSFET `LEVEL=1, 2, 3, 4 (BSIM1), 6 (Sakurai-Newton)`, plus dynamic **OpenVAF OSDI v0.3/v0.4** Verilog-A `.osdi` compact models (`--osdi`, verified to `3.25e-19 A` vs `ngspice-47`).
 - **Four-tier adaptive sparse LU + SoA SIMD**: 64-byte aligned `DeviceSoaBuffer`, conflict-free `CscGatherTable`, `CraneliftTopologyJit` (`x86_64`/`AArch64`), clean-room KLU-class **`CircuitSparseLu`** (Kuhn/MC21 transversal + Tarjan BTF + per-block AMD + Gilbert-Peierls LU + zero-allocation `refactor_block`), `FaerSupernodal` for dense-front 3D grids, adaptive LTE `.tran` (`BE -> BE -> BDF-2 -> Trapezoidal`), complex `.ac` & adjoint `.noise` ($Y(j\omega)^T \lambda = e_{\text{out}}$), and `O(1)` streaming rawfiles.
 - **Single-pass discrete adjoint sensitivities**: Computes exact DC parameter gradients `∂V/∂θ` (`9.33e-15` scale-normalized vs dense `f64` oracle; `1.2e-10`–`4.3e-10` vs 50-digit mpmath) via one `LᵀUᵀ` back-solve, with optional `PyO3` / `DLPack` adapter crate (`rustspice-py`) kept outside core Rust crates.
-- **Hardware GPU acceleration**: Optional NVIDIA `cuda-oxide` FP64 batched DC kernel (`rustspice-backend-cuda-simt::batch`, deterministic `cpu_ref` twin) plus a live **Apple Silicon Metal GPU ETH Ozaki-II** engine (`rustspice-backend-metal::{ozaki, metal_gpu}`) delivering machine-precision FP64 DGEMM & Complex 3M ZGEMM on zero-FP64 Apple GPUs via `MPS` FP16→FP32 and GPU `U192→FP64` CRT shaders.
+- **Hardware GPU acceleration & unified `--device auto`**: Exposes global `--device <auto|cpu|gpu|metal|cuda>` (default `auto`, honoring `$RUSTEDA_DEVICE`, with guaranteed CPU fallback when neither Metal nor CUDA is available), `--threads 0`, and `--format <text|json>`. Ships three GPU paths: (1) **Apple Silicon Metal DF64 Batched DC Newton solver** (`batch_metal.rs`, `fastMathEnabled=NO` + exact `ldexp` power-of-two dynamic scaling, hitting **1.56M corners/s** / **2.64×** vs 12T CPU / **4.99×** vs CPU API with `0` fallbacks), (2) **Apple Silicon Metal ETH Ozaki-II** FP64 DGEMM/ZGEMM (`metal_gpu.rs`, fused multi-modulus Barrett reduction + 4-plane aligned `MPSMatrix` + GPU `U192→FP64` CRT, hitting **672.0 GFLOP/s** / **1.81×** vs 12T CPU at `1.51e-15` rel. err), and (3) NVIDIA `cuda-oxide` FP64 batched DC (`rustspice-backend-cuda-simt::batch`).
 
 ## Quick Start
 
@@ -47,16 +47,17 @@ RustSpice compiles SPICE netlists (`.op`, `.dc`, `.tran`, `.ac`, `.noise`) into 
 # Build the CLI (or via superproject: ./dev build RustSpice --release)
 cargo build --release -p rustspice-cli
 
-# Run a 5-stage CMOS inverter chain transient simulation (or load a Verilog-A .osdi model via --osdi)
-target/release/rustspice run examples/cmos_ring_oscillator.sp --backend cpu
+# Run a 5-stage CMOS inverter chain transient simulation (--device auto default; load .osdi via --osdi)
+target/release/rustspice run examples/cmos_ring_oscillator.sp --format json
 
 # Compute discrete adjoint sensitivities
-target/release/rustspice adjoint examples/cmos_ring_oscillator.sp --target-node out
+target/release/rustspice adjoint examples/cmos_ring_oscillator.sp --target-node out --format json
 
-# Verify accuracy & benchmark against local ngspice-47 and Apple Metal GPU Ozaki-II
+# Verify accuracy & benchmark against ngspice-47, Metal DF64 batched DC & Metal Ozaki-II FP64
 target/release/rustspice bench-suite --no-timing --no-fuzz --scale small --teeth
 target/release/rustspice bench-ngspice --reps 7 --output .work/benchmark-report.md
-target/release/rustspice bench-ozaki --reps 5
+target/release/rustspice bench-batch --device auto --corners 128,1024,16384
+target/release/rustspice bench-ozaki --device auto --reps 5
 ```
 
 See [Architecture](docs/architecture.md), [Benchmark Report](docs/benchmark_report.md), [GPU Batch Report](docs/gpu_batch_report.md), [Ozaki-II Metal GPU Study](docs/ozaki_gpu_acceleration.md), and [Development Status](docs/development-status.md).
@@ -66,7 +67,7 @@ See [Architecture](docs/architecture.md), [Benchmark Report](docs/benchmark_repo
 - **Compact foundry models**: Live **OpenVAF OSDI v0.3/v0.4** Verilog-A models are now qualified across all three open PDKs (**22/22** fixtures covering IHP SG13G2 **PSP103** `≤ 0.043%`, SKY130A **BSIM4** `≤ 0.089%`, and GF180MCU D **BSIM4/BSIM3** `≤ 0.023%` at `1.71×–6.05×` speedup vs `ngspice-47`, powering `RustSRAM` 3-corner Liberty characterization; see [Foundry Qualification](docs/foundry-qualification.md)). Built-in non-OSDI `LEVEL=8/14/49/54` remain refused loudly unless provided as `.osdi` libraries.
 - **Analyses**: `.op`, `.dc`, `.tran`, `.ac`, `.noise`, and DC discrete adjoints are supported. `.tf`, `.pz`, `.disto`, `.sens`, and `.step` remain refused loudly.
 - **Remaining performance trade-offs**: `b4_cmos_100` runs **1.03×** e2e (`0.78×` like-for-like analysis vs `ngspice-47` SPARSE) because tighter LTE tolerances take more internal steps (`5.2×` lower waveform error).
-- **GPU maturity**: Real GPU kernels run in `rustspice-backend-cuda-simt::batch` (NVIDIA CUDA FP64 batched DC) and `rustspice-backend-metal` (Apple Silicon Metal Ozaki-II FP64 DGEMM/ZGEMM); wiring Ozaki-II into 3D Schur-complement / BEM solvers, CUDA-Tile execution, and WebGPU browser dispatch remain future work.
+- **GPU maturity**: Real GPU kernels run in `rustspice-backend-metal` (Apple Silicon Metal DF64 batched DC Newton solver & fused Barrett Ozaki-II FP64 DGEMM/ZGEMM) and `rustspice-backend-cuda-simt::batch` (NVIDIA CUDA FP64 batched DC), with `--device auto` selecting CPU vs GPU by matrix/batch size and per-thread workspace cache fit and falling back safely to CPU whenever no GPU is available; wiring Ozaki-II into 3D Schur-complement / BEM solvers, CUDA-Tile execution, and WebGPU browser dispatch remain future work.
 - **Core independence**: `rustspice-core` and `rustspice-solver` never depend on Python or PyTorch (`rustspice-py` is a separate optional adapter crate).
 
 ## License

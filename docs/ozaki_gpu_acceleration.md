@@ -1,6 +1,6 @@
 # ETH Zurich Ozaki-II FP64 GPU Acceleration Study
 
-Updated **2026-12-05**. This technical report evaluates GPU acceleration opportunities for RustSpice based on the ETH Zurich paper *"FP64 Is All You Want, INT8 Is All You Need, FP4/6/8 Is All You Have"* (Mazumder, Calotoiu, and Hoefler, `arXiv:2609.37693v1`, September 2026), and presents a **live, verified Rust + Apple Silicon Metal GPU implementation** (`rustspice-backend-metal::{ozaki, metal_gpu}`) reproducing full 53-bit IEEE-754 FP64 DGEMM and Complex 3M ZGEMM on an **Apple M6 GPU** that has **zero native FP64 hardware**.
+Updated **2026-12-06**. This technical report evaluates GPU acceleration opportunities for RustSpice based on the ETH Zurich paper *"FP64 Is All You Want, INT8 Is All You Need, FP4/6/8 Is All You Have"* (Mazumder, Calotoiu, and Hoefler, `arXiv:2609.37693v1`, September 2026), and presents a **live, verified Rust + Apple Silicon Metal GPU implementation** (`rustspice-backend-metal::{ozaki, metal_gpu}`) reproducing full 53-bit IEEE-754 FP64 DGEMM and Complex 3M ZGEMM on an **Apple M6 GPU** that has **zero native FP64 hardware** — reaching **`672.0 GFLOP/s`** (**1.81×** faster than the 12-core Apple M6 CPU and **10.67×** faster than 1T CPU) at $n = 4096$ with **`1.51e-15`** relative Frobenius error.
 
 ## 1. Core Idea of ETH Ozaki-II & Hardware Instantiation
 
@@ -31,7 +31,21 @@ Unlike NVIDIA Hopper/Ada FP8 Tensor Cores (which truncate internal FP32 accumula
 
 Furthermore, although Apple Metal Shading Language has **no `double` type**, it provides native 64-bit unsigned integer arithmetic (`ulong`, `mulhi`, `clz`). Our Metal compute shader `ozaki_crt_u192_to_f64bits` performs exact 192-bit constant-time CRT reconstruction (5 shift-subtracts, zero division) and packs the exact **IEEE-754 binary64 bit pattern** directly on the GPU into zero-copy `MTLResourceStorageModeShared` UMA memory.
 
-## 2. Live Apple M6 GPU Measurements (`rustspice bench-ozaki --reps 5`)
+## 2. Live Apple M6 GPU Measurements (`rustspice bench-ozaki --device auto --reps 5`)
+
+### 2.1 Fused Multi-Modulus Barrett Reduction Update (2026-12-06)
+
+In our 2026-12-06 optimization pass (`metal_gpu.rs`), replacing per-modulus 64-bit integer divisions with **fused multi-modulus Barrett reduction** (single pass over 53-bit `i64` mantissas, zero 64-bit hardware divisions) and **4-plane-aligned `MPSMatrix` layouts** accelerated Metal Ozaki-II by **`2.19×`** over the initial 2026-12-05 GPU baseline, overtaking the full 12-core Apple M6 CPU (`faer` FP64) decisively:
+
+| Workload ($n$) | CPU 1T (`faer`) | CPU 12T (`faer`) | Initial Metal (2026-12-05) | **Optimized Metal (2026-12-06)** | Speedup vs 12T / 1T / Prior GPU | `--device auto` | Rel. Frob. Error |
+| --- | ---: | ---: | ---: | ---: | --- | --- | ---: |
+| $n = 2048$ (`M16-17`) | 278.7 ms | 52.0 ms | 84.2 ms (204 GFLOP/s) | **`28.6 ms` (`600 GFLOP/s`)** | **1.82× vs 12T · 9.75× vs 1T · 2.94× vs prior** | `metal` | **`1.50e-15`** |
+| $n = 4096$ (`M16-19`) | 2,183.0 ms | 370.0 ms | 448.8 ms (306 GFLOP/s) | **`204.5 ms` (`672.0 GFLOP/s`)** | **1.81× vs 12T · 10.67× vs 1T · 2.19× vs prior** | `metal` | **`1.51e-15`** |
+| $n = 1024$ (Complex 3M) | ~139 ms | ~24.4 ms | 56.5 ms (152 GFLOP/s) | **`15.25 ms` (3M ZGEMM)** | **1.60× vs 12T · 3.71× vs prior** | `metal` | **`1.14e-15`** |
+
+Under `--device auto` (default), `rustspice` selects `cpu` for small matrices ($n \le 256$) and `metal` for $n \ge 512$, falling back cleanly to CPU whenever no GPU is available.
+
+### 2.2 Initial 2026-12-05 Phase Breakdown (`M16` Baseline)
 
 Measured on **Apple M6** (`12` CPU cores, `32 GiB` Unified Memory, macOS `arm64`, `rustc 1.100.0`, ETH Table II operand protocol $N(0,1)\cdot 2^{e_i}$, $e_i \in [-20, 20)$, median of 5 fused steady-state repetitions after warmup, verified against `faer` native FP64 DGEMM):
 

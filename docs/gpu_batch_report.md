@@ -1,6 +1,6 @@
-# Batched DC operating points: CPU vs CUDA
+# Batched DC operating points: CPU vs Apple Metal DF64 & NVIDIA CUDA
 
-Updated **2026-12-05**. This page documents `rustspice bench-batch`, which times batched DC operating points across the CPU solver batch API (`Simulator::run_batch_dc_op`), the batch kernel's pure-Rust `rayon` build (`cpu_ref`), and the optional NVIDIA `cuda-oxide` FP64 PTX kernel. For single-circuit differential benchmarks against `ngspice-47`, see [Benchmark report](benchmark_report.md); for our ETH Zurich Ozaki-II FP64 emulation study and live Apple Silicon Metal GPU benchmarks, see [Ozaki-II FP64 GPU Acceleration](ozaki_gpu_acceleration.md).
+Updated **2026-12-06**. This page documents `rustspice bench-batch`, which times batched DC operating points across the CPU solver batch API (`Simulator::run_batch_dc_op`), the batch kernel's pure-Rust `rayon` build (`cpu_ref`), the **Apple Silicon Metal DF64 batched Newton solver** (`rustspice-backend-metal::batch_metal`), and the optional NVIDIA `cuda-oxide` FP64 PTX kernel. For single-circuit differential benchmarks against `ngspice-47`, see [Benchmark report](benchmark_report.md); for our ETH Zurich Ozaki-II FP64 emulation study, see [Ozaki-II FP64 GPU Acceleration](ozaki_gpu_acceleration.md).
 
 ## Workloads
 
@@ -16,7 +16,20 @@ Updated **2026-12-05**. This page documents `rustspice bench-batch`, which times
 - **CPU batch API**: `Simulator::run_batch_dc_op` (`rayon`, one topology clone and one full CPU solve per corner). **`cpu_ref`**: the batch kernel's CPU build (`rayon`). **CUDA**: the same kernel source compiled to PTX by `cuda-oxide`, one corner per thread, FP64.
 - Differences are `max |a - b| / (1 + max(|a|, |b|))` over all corners and unknowns. Every corner the kernel does not converge is re-solved by the CPU solver and counted.
 
-## Apple M6 12-Core CPU Results (2026-12-05, `rustc 1.100.0`)
+## Apple M6 Metal DF64 vs 12-Core CPU Results (2026-12-06, `rustc 1.100.0`)
+
+`rustspice-backend-metal::batch_metal` compiles the batched Newton-Raphson DC solver into double-float (`df64`) Metal Shading Language with `fastMathEnabled = NO` and exact `ldexp` power-of-two dynamic exponent scaling (preventing high-gain CMOS Jacobian overflow on zero-FP64 Apple GPUs). Measured on **Apple M6** (`12` CPU cores + `12`-core Metal GPU, `32 GiB` UMA):
+
+| Workload | Corners | CPU batch API | `cpu_ref` (12T rayon) | **Metal DF64 GPU** | Metal Throughput | Speedup vs 12T / API | `--device auto` | Max Rel. Diff | CPU Re-Solves |
+| --- | ---: | ---: | ---: | ---: | ---: | --- | --- | ---: | ---: |
+| **32-diode supply corners** | 16,384 | 66 ms | 44.5 ms | **`10.9 ms`** | **1.50M corners/s** | **4.08× vs 12T · 6.06× vs API** | `metal` | `8.9e-15`–`1.2e-12` | **0** |
+| **32-diode supply corners** | 131,072 | 420 ms | 222 ms | **`84.1 ms`** | **1.56M corners/s** | **2.64× vs 12T · 4.99× vs API** | `metal` | `8.9e-15`–`1.2e-12` | **0** |
+| **32-diode Monte Carlo** (`97` params) | 16,384 | 66 ms | 44.5 ms | **`27.3 ms`** | **600k corners/s** | **1.63× vs 12T · 2.42× vs API** | `metal` | `8.9e-15`–`1.2e-12` | **0** |
+| **100-stage CMOS supply/input** (`200` MOS) | 16,384 | ~345 ms | ~105 ms | **3.41× vs API** | — | **3.41× vs API** (cache-fit prefers CPU vs 12T) | `cpu` | `≤ 1.2e-12` | **0** |
+
+Under `--device auto` (default), `rustspice` applies a per-thread workspace cache-fit heuristic on top of `rusteda-compute`: small batches (`≤ 1,024` corners) and large-workspace circuits (`100`-stage CMOS) stay on 12-core `cpu_ref`, while compact high-corner sweeps (`16k–131k` diode / MC corners) automatically dispatch to **Apple Metal DF64**, with guaranteed CPU fallback if no GPU is available.
+
+### Prior 2026-12-05 Apple M6 12-Core CPU-Only Baseline (`cpu_ref` vs CPU API)
 
 Measured on Apple M6 (`12` rayon threads, macOS `arm64`, median of 3 repetitions, load average `9.3 -> 12.2`; CUDA not present on macOS, so CUDA columns are not run):
 
