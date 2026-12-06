@@ -61,6 +61,59 @@ struct GpuCrtParams {
     inv_w: [u32; 24],
 }
 
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct ReduceAllParams {
+    rows: u32,
+    cols: u32,
+    src_stride: u32,
+    src_col_off: u32,
+    src_row_off: u32,
+    plane_stride: u32,
+    num_mod: u32,
+    _pad: u32,
+    moduli: [u32; 24],
+    inv_m: [u32; 24],
+    p20: [u32; 24],
+    p40: [u32; 24],
+}
+
+impl ReduceAllParams {
+    #[allow(clippy::too_many_arguments)]
+    fn new(
+        rows: usize,
+        cols: usize,
+        src_stride: usize,
+        src_col_off: usize,
+        src_row_off: usize,
+        plane_stride: usize,
+        moduli: &[u16],
+    ) -> Self {
+        let mut p = Self {
+            rows: rows as u32,
+            cols: cols as u32,
+            src_stride: src_stride as u32,
+            src_col_off: src_col_off as u32,
+            src_row_off: src_row_off as u32,
+            plane_stride: plane_stride as u32,
+            num_mod: moduli.len() as u32,
+            _pad: 0,
+            moduli: [1; 24],
+            inv_m: [0; 24],
+            p20: [0; 24],
+            p40: [0; 24],
+        };
+        for (i, &m_u16) in moduli.iter().enumerate() {
+            let m = u64::from(m_u16);
+            p.moduli[i] = m as u32;
+            p.inv_m[i] = ((1u64 << 32) / m) as u32;
+            p.p20[i] = ((1u64 << 20) % m) as u32;
+            p.p40[i] = ((1u64 << 40) % m) as u32;
+        }
+        p
+    }
+}
+
 #[link(name = "objc")]
 extern "C" {
     fn objc_getClass(name: *const c_char) -> Id;
@@ -190,51 +243,76 @@ const OZAKI_MSL_SOURCE: &str = r#"
 #include <metal_stdlib>
 using namespace metal;
 
-// 1. Reduce quantized 53-bit signed `long` slab into `half` (FP16) balanced residues mod `m`.
-// Every integer in [-119, 119] is bit-exact in IEEE-754 `half`!
+struct ReduceAllParams {
+    uint rows;
+    uint cols;
+    uint src_stride;
+    uint src_col_off;
+    uint src_row_off;
+    uint plane_stride;
+    uint num_mod;
+    uint _pad;
+    uint moduli[24];
+    uint inv_m[24];
+    uint p20[24];
+    uint p40[24];
+};
+
+// 1. Fused multi-modulus Barrett reduction: reads each 53-bit signed `long` ONCE and writes
+// all `num_mod` FP16 balanced residue planes with zero integer division instructions.
 kernel void ozaki_reduce_slab_to_f16(
-    device const long* src [[buffer(0)]],
-    device half* dst       [[buffer(1)]],
-    constant uint& rows    [[buffer(2)]],
-    constant uint& cols    [[buffer(3)]],
-    constant uint& src_stride [[buffer(4)]],
-    constant uint& src_col_off [[buffer(5)]],
-    constant uint& src_row_off [[buffer(6)]],
-    constant int& mod_v    [[buffer(7)]],
-    uint2 gid              [[thread_position_in_grid]]
+    device const long*        src [[buffer(0)]],
+    device half*              dst [[buffer(1)]],
+    constant ReduceAllParams& rp  [[buffer(2)]],
+    uint2 gid                     [[thread_position_in_grid]]
 ) {
     uint c = gid.x;
     uint r = gid.y;
-    if (r >= rows || c >= cols) return;
-    long x = src[(src_row_off + r) * src_stride + (src_col_off + c)];
-    long m = (long)mod_v;
-    long rem = x % m;
-    long half_m = m >> 1;
-    if (rem > half_m) rem -= m;
-    else if (rem < -half_m) rem += m;
-    dst[r * cols + c] = (half)((int)rem);
+    if (r >= rp.rows || c >= rp.cols) return;
+    long x = src[(rp.src_row_off + r) * rp.src_stride + (rp.src_col_off + c)];
+    bool neg = x < 0;
+    ulong ux = neg ? (ulong)(-x) : (ulong)x;
+    uint lo  = (uint)(ux & 0xFFFFFul);
+    uint mid = (uint)((ux >> 20) & 0xFFFFFul);
+    uint hi  = (uint)(ux >> 40);
+    uint out_idx = r * rp.cols + c;
+    for (uint l = 0; l < rp.num_mod; ++l) {
+        uint m = rp.moduli[l];
+        uint sum = lo + mid * rp.p20[l] + hi * rp.p40[l];
+        uint q = (uint)(((ulong)sum * (ulong)rp.inv_m[l]) >> 32);
+        uint rem = sum - q * m;
+        if (rem >= m) rem -= m;
+        int srem = neg ? -(int)rem : (int)rem;
+        int hm = (int)(m >> 1);
+        if (srem > hm) srem -= (int)m;
+        else if (srem < -hm) srem += (int)m;
+        dst[l * rp.plane_stride + out_idx] = (half)srem;
+    }
 }
 
-// 2. Epilogue: reduce exact FP32 slab product modulo `m` and accumulate into `ushort` residue plane.
+// 2. Division-free Barrett epilogue: reduces exact FP32 slab product modulo `m` and accumulates
+// into `ushort` residue plane.
 kernel void ozaki_epilogue_mod_acc(
     device const float* gemm_out [[buffer(0)]],
     device ushort* res_acc       [[buffer(1)]],
     constant uint& count         [[buffer(2)]],
-    constant int& mod_v          [[buffer(3)]],
-    constant uint& first_slab    [[buffer(4)]],
+    constant uint& mod_v         [[buffer(3)]],
+    constant uint& inv_m         [[buffer(4)]],
+    constant uint& first_slab    [[buffer(5)]],
     uint gid                     [[thread_position_in_grid]]
 ) {
     if (gid >= count) return;
-    long val = (long)rint(gemm_out[gid]);
-    long m = (long)mod_v;
-    long r = val % m;
-    if (r < 0) r += m;
+    int val = (int)rint(gemm_out[gid]);
+    uint u = (uint)(val < 0 ? -val : val);
+    uint q = (uint)(((ulong)u * (ulong)inv_m) >> 32);
+    uint r = u - q * mod_v;
+    if (r >= mod_v) r -= mod_v;
+    if (val < 0 && r != 0) r = mod_v - r;
     if (first_slab != 0) {
         res_acc[gid] = (ushort)r;
     } else {
-        long prev = (long)res_acc[gid];
-        long sum = prev + r;
-        if (sum >= m) sum -= m;
+        uint sum = (uint)res_acc[gid] + r;
+        if (sum >= mod_v) sum -= mod_v;
         res_acc[gid] = (ushort)sum;
     }
 }
@@ -594,13 +672,15 @@ impl MetalOzakiGpu {
         let max_slab_k = scheme.max_slab_k().min(k.max(1));
         let num_slabs = k.div_ceil(max_slab_k);
 
-        // Allocate shared UMA Metal buffers.
+        let plane_a_elems = (m * max_slab_k).next_multiple_of(256);
+        let plane_b_elems = (max_slab_k * n).next_multiple_of(256);
+        // Allocate shared UMA Metal buffers (all `num_mod` FP16 planes live concurrently -> 1x read of A/B!).
         let mut buf_a_i64 = MtlBuffer::new_shared(self.device, m * k * 8)?;
         let mut buf_b_i64 = MtlBuffer::new_shared(self.device, k * n * 8)?;
         let mut buf_ea = MtlBuffer::new_shared(self.device, m * 4)?;
         let mut buf_eb = MtlBuffer::new_shared(self.device, n * 4)?;
-        let buf_a_f16 = MtlBuffer::new_shared(self.device, m * max_slab_k * 2)?;
-        let buf_b_f16 = MtlBuffer::new_shared(self.device, max_slab_k * n * 2)?;
+        let buf_a_f16 = MtlBuffer::new_shared(self.device, num_mod * plane_a_elems * 2)?;
+        let buf_b_f16 = MtlBuffer::new_shared(self.device, num_mod * plane_b_elems * 2)?;
         let buf_gemm_f32 = MtlBuffer::new_shared(self.device, m * n * 4)?;
         let buf_res_u16 = MtlBuffer::new_shared(self.device, num_mod * m * n * 2)?;
         let buf_c_f64 = MtlBuffer::new_shared(self.device, m * n * 8)?;
@@ -671,46 +751,30 @@ impl MetalOzakiGpu {
             for slab in 0..num_slabs {
                 let k0 = slab * max_slab_k;
                 let kt = (k - k0).min(max_slab_k);
+                let slab_plane_a = (m * kt).next_multiple_of(256);
+                let slab_plane_b = (kt * n).next_multiple_of(256);
+
+                // 2a. Fused single-pass GPU Reduce across all `L` moduli (reads A/B once per slab!)
+                let rp_a = ReduceAllParams::new(m, kt, k, k0, 0, slab_plane_a, &moduli);
+                let rp_b = ReduceAllParams::new(kt, n, n, 0, k0, slab_plane_b, &moduli);
+                encode_reduce_all(cb, self.pso_reduce, buf_a_i64.raw, buf_a_f16.raw, &rp_a);
+                encode_reduce_all(cb, self.pso_reduce, buf_b_i64.raw, buf_b_f16.raw, &rp_b);
 
                 let desc_a = make_mps_matrix_desc(m, kt, kt * 2, MPS_DATA_TYPE_FLOAT16);
                 let desc_b = make_mps_matrix_desc(kt, n, n * 2, MPS_DATA_TYPE_FLOAT16);
-                let mat_a = make_mps_matrix(buf_a_f16.raw, desc_a);
-                let mat_b = make_mps_matrix(buf_b_f16.raw, desc_b);
                 let mps_mm = make_mps_matmul(self.device, m, n, kt);
 
                 for (l, &mod_u16) in moduli.iter().enumerate() {
-                    let mod_i32 = i32::from(mod_u16);
-                    // 2a. GPU Reduce A_slab and B_slab -> FP16
-                    encode_reduce(
-                        cb,
-                        self.pso_reduce,
-                        buf_a_i64.raw,
-                        buf_a_f16.raw,
-                        m as u32,
-                        kt as u32,
-                        k as u32,
-                        k0 as u32,
-                        0,
-                        mod_i32,
-                    );
-                    encode_reduce(
-                        cb,
-                        self.pso_reduce,
-                        buf_b_i64.raw,
-                        buf_b_f16.raw,
-                        kt as u32,
-                        n as u32,
-                        n as u32,
-                        0,
-                        k0 as u32,
-                        mod_i32,
-                    );
+                    let mat_a = make_mps_matrix_offset(buf_a_f16.raw, l * slab_plane_a * 2, desc_a);
+                    let mat_b = make_mps_matrix_offset(buf_b_f16.raw, l * slab_plane_b * 2, desc_b);
                     // 2b. MPSMatrixMultiplication (Apple Silicon hardware matrix unit FP16 -> FP32!)
                     encode_mps_matmul(mps_mm, cb, mat_a, mat_b, mat_c);
                     gemm_calls += 1;
 
-                    // 2c. GPU Epilogue: `rint(f32) mod m` accumulated into `buf_res_u16[l * mn..]`
+                    // 2c. Division-free Barrett Epilogue into `buf_res_u16[l * mn..]`
                     let res_byte_off = l * mn * 2;
+                    let mod_u32 = u32::from(mod_u16);
+                    let inv_m = ((1u64 << 32) / u64::from(mod_u16)) as u32;
                     encode_epilogue(
                         cb,
                         self.pso_epilogue,
@@ -718,14 +782,15 @@ impl MetalOzakiGpu {
                         buf_res_u16.raw,
                         res_byte_off,
                         mn as u32,
-                        mod_i32,
+                        mod_u32,
+                        inv_m,
                         u32::from(slab == 0),
                     );
+                    msg_release(mat_a);
+                    msg_release(mat_b);
                 }
 
                 msg_release(mps_mm);
-                msg_release(mat_a);
-                msg_release(mat_b);
             }
 
             msg_release(mat_c);
@@ -797,13 +862,15 @@ impl MetalOzakiGpu {
         let num_slabs = k.div_ceil(max_slab_k);
         let mn = m * n;
 
+        let plane_a_elems = (m * max_slab_k).next_multiple_of(256);
+        let plane_b_elems = (max_slab_k * n).next_multiple_of(256);
         // Pre-allocate all UMA shared buffers once (zero allocation inside the timed loop).
         let mut buf_a_i64 = MtlBuffer::new_shared(self.device, m * k * 8)?;
         let mut buf_b_i64 = MtlBuffer::new_shared(self.device, k * n * 8)?;
         let mut buf_ea = MtlBuffer::new_shared(self.device, m * 4)?;
         let mut buf_eb = MtlBuffer::new_shared(self.device, n * 4)?;
-        let buf_a_f16 = MtlBuffer::new_shared(self.device, m * max_slab_k * 2)?;
-        let buf_b_f16 = MtlBuffer::new_shared(self.device, max_slab_k * n * 2)?;
+        let buf_a_f16 = MtlBuffer::new_shared(self.device, num_mod * plane_a_elems * 2)?;
+        let buf_b_f16 = MtlBuffer::new_shared(self.device, num_mod * plane_b_elems * 2)?;
         let buf_gemm_f32 = MtlBuffer::new_shared(self.device, mn * 4)?;
         let buf_res_u16 = MtlBuffer::new_shared(self.device, num_mod * mn * 2)?;
         let buf_c_f64 = MtlBuffer::new_shared(self.device, mn * 8)?;
@@ -832,22 +899,55 @@ impl MetalOzakiGpu {
             gpu_crt.inv_w[i] = u32::from(crt.inv_w[i]);
         }
 
-        // Pre-build MPS matrix wrappers & matmul descriptors once per slab size.
+        // Pre-build MPS matrix wrappers & matmul descriptors once per slab size & modulus plane.
         let desc_c = unsafe { make_mps_matrix_desc(m, n, n * 4, MPS_DATA_TYPE_FLOAT32) };
         let mat_c = unsafe { make_mps_matrix(buf_gemm_f32.raw, desc_c) };
-        let mut slab_objs: Vec<(usize, usize, Id, Id, Id)> = Vec::with_capacity(num_slabs);
+        struct SlabPlan {
+            rp_a: ReduceAllParams,
+            rp_b: ReduceAllParams,
+            mats_a: Vec<Id>,
+            mats_b: Vec<Id>,
+            mps_mm: Id,
+        }
+        let mut slab_objs: Vec<SlabPlan> = Vec::with_capacity(num_slabs);
         for slab in 0..num_slabs {
             let k0 = slab * max_slab_k;
             let kt = (k - k0).min(max_slab_k);
+            let slab_plane_a = (m * kt).next_multiple_of(256);
+            let slab_plane_b = (kt * n).next_multiple_of(256);
+            let rp_a = ReduceAllParams::new(m, kt, k, k0, 0, slab_plane_a, &moduli);
+            let rp_b = ReduceAllParams::new(kt, n, n, 0, k0, slab_plane_b, &moduli);
             unsafe {
                 let desc_a = make_mps_matrix_desc(m, kt, kt * 2, MPS_DATA_TYPE_FLOAT16);
                 let desc_b = make_mps_matrix_desc(kt, n, n * 2, MPS_DATA_TYPE_FLOAT16);
-                let mat_a = make_mps_matrix(buf_a_f16.raw, desc_a);
-                let mat_b = make_mps_matrix(buf_b_f16.raw, desc_b);
+                let mut mats_a = Vec::with_capacity(num_mod);
+                let mut mats_b = Vec::with_capacity(num_mod);
+                for l in 0..num_mod {
+                    mats_a.push(make_mps_matrix_offset(
+                        buf_a_f16.raw,
+                        l * slab_plane_a * 2,
+                        desc_a,
+                    ));
+                    mats_b.push(make_mps_matrix_offset(
+                        buf_b_f16.raw,
+                        l * slab_plane_b * 2,
+                        desc_b,
+                    ));
+                }
                 let mps_mm = make_mps_matmul(self.device, m, n, kt);
-                slab_objs.push((k0, kt, mat_a, mat_b, mps_mm));
+                slab_objs.push(SlabPlan {
+                    rp_a,
+                    rp_b,
+                    mats_a,
+                    mats_b,
+                    mps_mm,
+                });
             }
         }
+        let inv_moduli: Vec<u32> = moduli
+            .iter()
+            .map(|&m_u16| ((1u64 << 32) / u64::from(m_u16)) as u32)
+            .collect();
 
         let mut run_once = |profile_split: bool| -> Result<OzakiTimings, String> {
             let _inner_pool = AutoreleasePool::new();
@@ -883,34 +983,11 @@ impl MetalOzakiGpu {
                 if cb.is_null() {
                     return Err("Metal failed to create commandBuffer".to_string());
                 }
-                for (slab, &(k0, kt, mat_a, mat_b, mps_mm)) in slab_objs.iter().enumerate() {
+                for (slab, sp) in slab_objs.iter().enumerate() {
+                    encode_reduce_all(cb, self.pso_reduce, buf_a_i64.raw, buf_a_f16.raw, &sp.rp_a);
+                    encode_reduce_all(cb, self.pso_reduce, buf_b_i64.raw, buf_b_f16.raw, &sp.rp_b);
                     for (l, &mod_u16) in moduli.iter().enumerate() {
-                        let mod_i32 = i32::from(mod_u16);
-                        encode_reduce(
-                            cb,
-                            self.pso_reduce,
-                            buf_a_i64.raw,
-                            buf_a_f16.raw,
-                            m as u32,
-                            kt as u32,
-                            k as u32,
-                            k0 as u32,
-                            0,
-                            mod_i32,
-                        );
-                        encode_reduce(
-                            cb,
-                            self.pso_reduce,
-                            buf_b_i64.raw,
-                            buf_b_f16.raw,
-                            kt as u32,
-                            n as u32,
-                            n as u32,
-                            0,
-                            k0 as u32,
-                            mod_i32,
-                        );
-                        encode_mps_matmul(mps_mm, cb, mat_a, mat_b, mat_c);
+                        encode_mps_matmul(sp.mps_mm, cb, sp.mats_a[l], sp.mats_b[l], mat_c);
                         gemm_calls += 1;
                         encode_epilogue(
                             cb,
@@ -919,7 +996,8 @@ impl MetalOzakiGpu {
                             buf_res_u16.raw,
                             l * mn * 2,
                             mn as u32,
-                            mod_i32,
+                            u32::from(mod_u16),
+                            inv_moduli[l],
                             u32::from(slab == 0),
                         );
                     }
@@ -987,10 +1065,14 @@ impl MetalOzakiGpu {
 
         // Release pre-built MPS handles
         unsafe {
-            for (_, _, ma, mb, mm) in slab_objs {
-                msg_release(mm);
-                msg_release(ma);
-                msg_release(mb);
+            for sp in slab_objs {
+                msg_release(sp.mps_mm);
+                for ma in sp.mats_a {
+                    msg_release(ma);
+                }
+                for mb in sp.mats_b {
+                    msg_release(mb);
+                }
             }
             msg_release(mat_c);
         }
@@ -1042,6 +1124,22 @@ unsafe fn make_mps_matrix(buf: Id, desc: Id) -> Id {
     unsafe { f(alloc, sel(b"initWithBuffer:descriptor:\0"), buf, desc) }
 }
 
+unsafe fn make_mps_matrix_offset(buf: Id, offset: usize, desc: Id) -> Id {
+    let c = unsafe { cls(b"MPSMatrix\0") };
+    let alloc = unsafe { msg_id(c, sel(b"alloc\0")) };
+    let f: unsafe extern "C" fn(Id, Sel, Id, usize, Id) -> Id =
+        unsafe { std::mem::transmute(objc_msgSend as *const ()) };
+    unsafe {
+        f(
+            alloc,
+            sel(b"initWithBuffer:offset:descriptor:\0"),
+            buf,
+            offset,
+            desc,
+        )
+    }
+}
+
 unsafe fn make_mps_matmul(device: Id, m: usize, n: usize, k: usize) -> Id {
     let c = unsafe { cls(b"MPSMatrixMultiplication\0") };
     let alloc = unsafe { msg_id(c, sel(b"alloc\0")) };
@@ -1078,19 +1176,7 @@ unsafe fn encode_mps_matmul(mm: Id, cb: Id, a: Id, b: Id, c: Id) {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-unsafe fn encode_reduce(
-    cb: Id,
-    pso: Id,
-    src_buf: Id,
-    dst_buf: Id,
-    rows: u32,
-    cols: u32,
-    src_stride: u32,
-    src_col_off: u32,
-    src_row_off: u32,
-    mod_v: i32,
-) {
+unsafe fn encode_reduce_all(cb: Id, pso: Id, src_buf: Id, dst_buf: Id, params: &ReduceAllParams) {
     let enc = unsafe { msg_id(cb, sel(b"computeCommandEncoder\0")) };
     let set_pso: unsafe extern "C" fn(Id, Sel, Id) =
         unsafe { std::mem::transmute(objc_msgSend as *const ()) };
@@ -1107,48 +1193,13 @@ unsafe fn encode_reduce(
         set_bytes(
             enc,
             sel(b"setBytes:length:atIndex:\0"),
-            &rows as *const u32 as *const c_void,
-            4,
+            (params as *const ReduceAllParams).cast::<c_void>(),
+            std::mem::size_of::<ReduceAllParams>(),
             2,
         );
-        set_bytes(
-            enc,
-            sel(b"setBytes:length:atIndex:\0"),
-            &cols as *const u32 as *const c_void,
-            4,
-            3,
-        );
-        set_bytes(
-            enc,
-            sel(b"setBytes:length:atIndex:\0"),
-            &src_stride as *const u32 as *const c_void,
-            4,
-            4,
-        );
-        set_bytes(
-            enc,
-            sel(b"setBytes:length:atIndex:\0"),
-            &src_col_off as *const u32 as *const c_void,
-            4,
-            5,
-        );
-        set_bytes(
-            enc,
-            sel(b"setBytes:length:atIndex:\0"),
-            &src_row_off as *const u32 as *const c_void,
-            4,
-            6,
-        );
-        set_bytes(
-            enc,
-            sel(b"setBytes:length:atIndex:\0"),
-            &mod_v as *const i32 as *const c_void,
-            4,
-            7,
-        );
         let grid = MtlSize {
-            width: cols as usize,
-            height: rows as usize,
+            width: params.cols as usize,
+            height: params.rows as usize,
             depth: 1,
         };
         let tg = MtlSize {
@@ -1174,7 +1225,8 @@ unsafe fn encode_epilogue(
     res_buf: Id,
     res_byte_off: usize,
     count: u32,
-    mod_v: i32,
+    mod_v: u32,
+    inv_m: u32,
     first_slab: u32,
 ) {
     let enc = unsafe { msg_id(cb, sel(b"computeCommandEncoder\0")) };
@@ -1206,16 +1258,23 @@ unsafe fn encode_epilogue(
         set_bytes(
             enc,
             sel(b"setBytes:length:atIndex:\0"),
-            &mod_v as *const i32 as *const c_void,
+            &mod_v as *const u32 as *const c_void,
             4,
             3,
         );
         set_bytes(
             enc,
             sel(b"setBytes:length:atIndex:\0"),
+            &inv_m as *const u32 as *const c_void,
+            4,
+            4,
+        );
+        set_bytes(
+            enc,
+            sel(b"setBytes:length:atIndex:\0"),
             &first_slab as *const u32 as *const c_void,
             4,
-            4,
+            5,
         );
         let grid = MtlSize {
             width: count as usize,

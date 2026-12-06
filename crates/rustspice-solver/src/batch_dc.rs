@@ -13,6 +13,8 @@ use rustspice_backend_cpu::{BatchCircuitInput, BatchCircuitOutput};
 use rustspice_backend_cuda_simt::batch::{
     solve_cpu_ref, BatchPlan, BatchSolution, CudaBatchSolver, NewtonSettings, ParamSlot,
 };
+#[cfg(target_os = "macos")]
+use rustspice_backend_metal::MetalBatchSolver;
 use rustspice_core::{DeviceSoaBuffer, SimError, SimResult};
 
 use crate::linear::AdaptiveSparseSolver;
@@ -26,6 +28,9 @@ pub enum BatchDcEngine<'a> {
     CpuRef,
     /// A CUDA GPU.
     Cuda(&'a CudaBatchSolver),
+    /// An Apple Silicon Metal GPU (`df64` UMA zero-copy).
+    #[cfg(target_os = "macos")]
+    Metal(&'a MetalBatchSolver),
 }
 
 /// Result of [`Simulator::run_batch_dc_op_with`].
@@ -259,6 +264,30 @@ impl Simulator {
                         backend: "cuda-batch".to_string(),
                         message: e.to_string(),
                     })?
+            }
+            #[cfg(target_os = "macos")]
+            BatchDcEngine::Metal(gpu) => {
+                let msol = gpu
+                    .solve_plan(
+                        plan.pu(),
+                        plan.pf(),
+                        plan.dim(),
+                        plan.num_params(),
+                        plan.workspace_slots(),
+                        &params,
+                        corners,
+                        None,
+                    )
+                    .map_err(|e| SimError::BackendError {
+                        backend: "metal-batch".to_string(),
+                        message: e,
+                    })?;
+                BatchSolution {
+                    dim: msol.dim,
+                    x: msol.x,
+                    status: msol.status,
+                    iterations: msol.iterations,
+                }
             }
         };
         let mut outputs: Vec<BatchCircuitOutput> = (0..corners)

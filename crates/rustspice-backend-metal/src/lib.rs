@@ -19,8 +19,13 @@ use rustspice_ir::{
 };
 
 #[cfg(target_os = "macos")]
+pub mod batch_metal;
+#[cfg(target_os = "macos")]
 pub mod metal_gpu;
 pub mod ozaki;
+
+#[cfg(target_os = "macos")]
+pub use batch_metal::{MetalBatchSolution, MetalBatchSolver};
 
 /// Represents a Unified Memory Architecture (`MTLResourceStorageModeShared`) buffer shared
 /// without copy between CPU and Apple GPU.

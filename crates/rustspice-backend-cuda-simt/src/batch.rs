@@ -656,6 +656,16 @@ impl BatchPlan {
         self.slots
     }
 
+    /// Raw flattened `u32` plan header and index arrays.
+    pub fn pu(&self) -> &[u32] {
+        &self.pu
+    }
+
+    /// Raw flattened `f64` plan scalars and device arrays.
+    pub fn pf(&self) -> &[f64] {
+        &self.pf
+    }
+
     /// Size of the plan itself in bytes.
     pub fn plan_bytes(&self) -> usize {
         4 * self.pu.len() + 8 * self.pf.len()

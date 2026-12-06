@@ -9,7 +9,12 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Instant;
 
-use clap::{Parser, Subcommand};
+use clap::{Parser, Subcommand, ValueEnum};
+use rusteda_compute::device::{
+    select_device, select_device_with_profile, DeviceChoice, HardwareProfile, WorkloadProfile,
+    DEVICE_ENV_VAR,
+};
+use rusteda_compute::GpuRuntime;
 use rustspice_backend_cpu::CpuSimdBackend;
 use rustspice_backend_cuda_simt::CudaSimtBackend;
 use rustspice_backend_cuda_tile::{CudaTileBackend, TileShape};
@@ -22,26 +27,87 @@ use rustspice_ir::{
 };
 use rustspice_solver::{DiscardRows, ParameterGradSpec, Simulator, TranSpec};
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+enum DeviceArg {
+    /// Pure-Rust CPU execution (default across the RustEDA suite).
+    Cpu,
+    /// Require GPU acceleration (Apple Metal or NVIDIA CUDA).
+    Gpu,
+    /// Task- and hardware-aware CPU/GPU selection.
+    Auto,
+    /// Require Apple Silicon Metal GPU execution.
+    Metal,
+    /// Require NVIDIA CUDA GPU execution.
+    Cuda,
+}
+
+impl From<DeviceArg> for DeviceChoice {
+    fn from(value: DeviceArg) -> Self {
+        match value {
+            DeviceArg::Cpu => Self::Cpu,
+            DeviceArg::Gpu => Self::Gpu,
+            DeviceArg::Auto => Self::Auto,
+            DeviceArg::Metal => Self::Metal,
+            DeviceArg::Cuda => Self::Cuda,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+enum OutputFormat {
+    Text,
+    Json,
+}
+
 #[derive(Parser, Debug)]
 #[command(
     name = "rustspice",
     version,
-    about = "Next-Generation Heterogeneous Differentiable SPICE Circuit Simulator"
+    about = "Next-Generation Heterogeneous Differentiable SPICE Circuit Simulator",
+    after_help = "\
+Examples:
+  rustspice run circuit.sp
+  rustspice run circuit.sp --raw wave.raw --stats stats.json --format json
+  rustspice adjoint circuit.sp --target-node out --format json
+  rustspice bench-batch --device auto --corners 128,1024,16384
+  rustspice bench-ozaki --device gpu --reps 3"
 )]
 struct Cli {
+    /// Compute accelerator (`cpu` default, `gpu`, `auto`, `metal`, `cuda`).
+    #[arg(
+        long,
+        global = true,
+        value_enum,
+        default_value_t = DeviceArg::Cpu,
+        env = DEVICE_ENV_VAR
+    )]
+    device: DeviceArg,
+    /// CPU worker threads (`0` = all logical cores).
+    #[arg(long, global = true, default_value_t = 0)]
+    threads: usize,
+    /// Output format (`text` or `json`).
+    #[arg(long, global = true, value_enum, default_value_t = OutputFormat::Text)]
+    format: OutputFormat,
+    /// Suppress non-essential human-readable stdout output.
+    #[arg(short = 'q', long, global = true)]
+    quiet: bool,
+    /// Emit verbose device-selection diagnostics to stderr.
+    #[arg(short = 'v', long, global = true)]
+    verbose: bool,
     #[command(subcommand)]
     command: Commands,
 }
 
 #[derive(Subcommand, Debug)]
 enum Commands {
-    /// Run a SPICE netlist simulation (`.op`, `.dc`, `.tran`)
+    /// Run a SPICE netlist simulation (`.op`, `.dc`, `.ac`, `.noise`, `.tran`)
     Run {
         /// Path to the input SPICE `.sp` / `.cir` netlist file
         netlist: PathBuf,
-        /// Hardware execution backend (`cpu`, `metal`, `cuda-tile`, `cuda-simt`, `wasm`)
-        #[arg(long, default_value = "cpu")]
-        backend: String,
+        /// Explicit execution backend override (`cpu`, `metal`, `cuda-tile`, `cuda-simt`, `wasm`).
+        /// When omitted, `--device` governs backend selection.
+        #[arg(long)]
+        backend: Option<String>,
         /// Pre-load one or more OpenVAF-compiled `.osdi` compact model shared libraries (repeatable)
         #[arg(long = "osdi")]
         osdi: Vec<PathBuf>,
@@ -99,7 +165,7 @@ enum Commands {
     BenchSuite(bench::SuiteArgs),
     /// Run the six legacy head-to-head benchmarks against local `ngspice` (interleaved subprocess timing, tight references)
     BenchNgspice(bench::legacy::LegacyArgs),
-    /// Time batched DC operating points on the CPU batch API, the batch kernel's CPU build and a CUDA GPU
+    /// Time batched DC operating points on CPU (`run_batch_dc_op`, rayon `cpu_ref`) vs GPU (Apple Metal DF64 / CUDA FP64)
     BenchBatch(bench::batch_gpu::BatchArgs),
     /// Benchmark ETH Zurich Ozaki-II FP64 DGEMM & Complex 3M ZGEMM emulation on Apple Metal GPU vs CPU FP64
     BenchOzaki {
@@ -122,8 +188,79 @@ fn select_backend(name: &str) -> Result<Arc<dyn ComputeBackend>, String> {
     }
 }
 
-fn main() -> Result<(), Box<dyn std::error::Error>> {
+fn resolve_run_backend(
+    explicit_backend: Option<&str>,
+    device: DeviceChoice,
+    threads: usize,
+    verbose: bool,
+) -> Result<(String, String), String> {
+    if let Some(b) = explicit_backend {
+        return Ok((b.to_owned(), b.to_ascii_lowercase()));
+    }
+    // Single-circuit SPICE analyses (`.op`/`.dc`/`.ac`/`.noise`/`.tran`) are dominated by
+    // sequential sparse LU factorizations; GPU acceleration targets batched multi-corner DC
+    // (`bench-batch` / `run_batch_dc_op_with`) and dense Ozaki-II GEMM (`bench-ozaki`).
+    let decision = select_device(device, &WorkloadProfile::serial_or_io(threads))
+        .map_err(|e| e.to_string())?;
+    if verbose {
+        eprintln!("[rustspice] {}", decision.summary_line());
+    }
+    match device {
+        DeviceChoice::Cpu | DeviceChoice::Auto => Ok(("cpu".to_owned(), "cpu".to_owned())),
+        DeviceChoice::Metal => {
+            if verbose {
+                eprintln!(
+                    "[rustspice] note: single-circuit `run` uses DF64 device-eval emulation (`metal`); GPU compute acceleration targets batched DC (`bench-batch`) and Ozaki-II (`bench-ozaki`)."
+                );
+            }
+            Ok(("metal".to_owned(), "metal".to_owned()))
+        }
+        DeviceChoice::Gpu => {
+            if cfg!(target_os = "macos") {
+                Ok(("metal".to_owned(), "metal".to_owned()))
+            } else {
+                Ok(("cuda-simt".to_owned(), "cuda-simt".to_owned()))
+            }
+        }
+        DeviceChoice::Cuda => Ok(("cuda-simt".to_owned(), "cuda-simt".to_owned())),
+    }
+}
+
+fn main() -> std::process::ExitCode {
     let cli = Cli::parse();
+    let format = cli.format;
+    match run_cli(cli) {
+        Ok(code) => code,
+        Err(e) => {
+            if matches!(format, OutputFormat::Json) {
+                let payload = serde_json::json!({
+                    "schema": "rusteda.v1",
+                    "tool": "rustspice",
+                    "status": "error",
+                    "error": e.to_string(),
+                });
+                eprintln!("{payload}");
+            } else {
+                eprintln!("Error: {e:?}");
+            }
+            std::process::ExitCode::from(1)
+        }
+    }
+}
+
+fn run_cli(cli: Cli) -> Result<std::process::ExitCode, Box<dyn std::error::Error>> {
+    let device: DeviceChoice = cli.device.into();
+    let threads = cli.threads;
+    let emit_json = matches!(cli.format, OutputFormat::Json);
+    let quiet = cli.quiet;
+    let verbose = cli.verbose;
+
+    if threads > 0 {
+        let _ = rayon::ThreadPoolBuilder::new()
+            .num_threads(threads)
+            .build_global();
+    }
+
     match cli.command {
         Commands::Run {
             netlist,
@@ -140,14 +277,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             max_expanded_cards,
             max_expanded_mib,
         } => {
-            if osdi_time_invariant {
+            if osdi_time_invariant && threads == 0 {
                 // Participate in the OSDI batches on the simulation thread.
-                // A short Newton iteration should not wait for a separate
-                // dispatcher before it can start evaluating its devices.
-                rayon::ThreadPoolBuilder::new()
+                let _ = rayon::ThreadPoolBuilder::new()
                     .use_current_thread()
-                    .build_global()?;
+                    .build_global();
             }
+            let (resolved_backend, device_selected) =
+                resolve_run_backend(backend.as_deref(), device, threads, verbose)?;
             let mut limits = ResourceLimits::default();
             if let Some(v) = max_points {
                 limits.max_points = v;
@@ -164,24 +301,31 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             if let Some(v) = max_expanded_mib {
                 limits.max_expanded_bytes = v.saturating_mul(1 << 20);
             }
-            if let Err(e) = run_deck(
+            match run_deck(
                 &netlist,
-                &backend,
+                &resolved_backend,
+                device,
+                &device_selected,
                 &osdi,
                 osdi_time_invariant,
                 raw.as_deref(),
                 stats.as_deref(),
                 internal_points,
                 strict,
+                emit_json,
+                quiet,
                 &limits,
             ) {
-                if e.downcast_ref::<RawWriteError>().is_some() {
-                    // a harness-side I/O failure (full or read-only scratch disk) is not a simulator failure:
-                    // the dedicated exit code lets `bench-suite` classify the case `unverified`, not `loud_error`
-                    eprintln!("Error: {e}");
-                    std::process::exit(bench::rustsim::HARNESS_IO_EXIT);
+                Ok(()) => {}
+                Err(e) => {
+                    if e.downcast_ref::<RawWriteError>().is_some() {
+                        eprintln!("Error: {e}");
+                        return Ok(std::process::ExitCode::from(
+                            bench::rustsim::HARNESS_IO_EXIT as u8,
+                        ));
+                    }
+                    return Err(e);
                 }
-                return Err(e);
             }
         }
         Commands::Adjoint {
@@ -205,16 +349,42 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let t0 = Instant::now();
             let (_op, adj) = sim.run_dc_adjoint(&target_node, &specs)?;
             let adj_us = t0.elapsed().as_secs_f64() * 1e6;
-            println!(
-                "[Discrete Adjoint] Computed {} parameter sensitivities for V({target_node}) in {:.2} us:",
-                adj.gradients.len(),
-                adj_us
-            );
-            for (spec, &grad) in specs.iter().zip(adj.gradients.iter()) {
+            if emit_json {
+                let grads: Vec<serde_json::Value> = specs
+                    .iter()
+                    .zip(adj.gradients.iter())
+                    .map(|(spec, &grad)| {
+                        serde_json::json!({
+                            "device": spec.device_name,
+                            "param": spec.param_name,
+                            "gradient": grad,
+                        })
+                    })
+                    .collect();
+                let payload = serde_json::json!({
+                    "schema": "rusteda.v1",
+                    "tool": "rustspice",
+                    "command": "adjoint",
+                    "netlist": netlist.display().to_string(),
+                    "target_node": target_node,
+                    "device_requested": device.name(),
+                    "device_selected": "cpu",
+                    "elapsed_us": adj_us,
+                    "gradients": grads,
+                });
+                println!("{}", serde_json::to_string_pretty(&payload)?);
+            } else if !quiet {
                 println!(
-                    "  dV({target_node})/d({}.{}) = {:.9e}",
-                    spec.device_name, spec.param_name, grad
+                    "[Discrete Adjoint] Computed {} parameter sensitivities for V({target_node}) in {:.2} us:",
+                    adj.gradients.len(),
+                    adj_us
                 );
+                for (spec, &grad) in specs.iter().zip(adj.gradients.iter()) {
+                    println!(
+                        "  dV({target_node})/d({}.{}) = {:.9e}",
+                        spec.device_name, spec.param_name, grad
+                    );
+                }
             }
         }
         Commands::Codegen { model, target } => {
@@ -251,16 +421,22 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             std::process::exit(bench::legacy::run(args));
         }
         Commands::BenchBatch(args) => {
-            std::process::exit(bench::batch_gpu::run(args));
+            std::process::exit(bench::batch_gpu::run(args, device, threads, emit_json));
         }
         Commands::BenchOzaki { reps } => {
-            run_bench_ozaki(reps)?;
+            run_bench_ozaki(reps, device, threads, emit_json, verbose)?;
         }
     }
-    Ok(())
+    Ok(std::process::ExitCode::SUCCESS)
 }
 
-fn run_bench_ozaki(reps: usize) -> Result<(), Box<dyn std::error::Error>> {
+fn run_bench_ozaki(
+    reps: usize,
+    device: DeviceChoice,
+    threads: usize,
+    emit_json: bool,
+    verbose: bool,
+) -> Result<(), Box<dyn std::error::Error>> {
     use rustspice_backend_metal::ozaki::{
         ldexp_f64, ozaki_dgemm_cpu, ozaki_zgemm_3m_with, rel_frobenius_err, ruiz_equilibrate,
         OzakiScheme,
@@ -330,35 +506,58 @@ fn run_bench_ozaki(reps: usize) -> Result<(), Box<dyn std::error::Error>> {
         (out, times[times.len() / 2])
     };
 
-    println!("=== ETH Zurich Ozaki-II (arXiv:2609.37693v1) FP64 Emulation Benchmark ===");
-    println!("Protocol: ETH Table II (N(0,1)*2^e, e in [-20, 20)), reps={reps} median");
-    println!();
+    if !emit_json {
+        println!("=== ETH Zurich Ozaki-II (arXiv:2609.37693v1) FP64 Emulation Benchmark ===");
+        println!(
+            "Protocol: ETH Table II (N(0,1)*2^e, e in [-20, 20)), reps={reps} median, device={}",
+            device.name()
+        );
+        println!();
+    }
+
+    let mut json_rows: Vec<serde_json::Value> = Vec::new();
+    let mut hw_name = String::from("CPU");
 
     #[cfg(target_os = "macos")]
     {
-        let gpu = rustspice_backend_metal::metal_gpu::MetalOzakiGpu::new()
-            .map_err(|e| format!("Metal GPU init failed: {e}"))?;
-        let ncpu = std::thread::available_parallelism()
-            .map(|p| p.get())
-            .unwrap_or(1);
-        println!(
-            "Hardware: {} (Metal UMA zero-copy, MPS FP16->FP32 + GPU U192->FP64 CRT) vs CPU {ncpu}T faer FP64",
-            gpu.device_name()
-        );
-        println!(
-            "{:<6} {:<8} {:>9} {:>9} {:>9} {:>9} {:>9} {:>9} {:>10} {:>10}",
-            "n",
-            "scheme",
-            "CPU-1T",
-            "CPU-NT",
-            "GPU-tot",
-            "Scale",
-            "GPU-MM",
-            "GPU-CRT",
-            "GPU-GFL/s",
-            "RelFrobErr"
-        );
-        println!("{}", "-".repeat(102));
+        let use_gpu = device != DeviceChoice::Cpu;
+        let gpu = if use_gpu {
+            Some(
+                rustspice_backend_metal::metal_gpu::MetalOzakiGpu::new()
+                    .map_err(|e| format!("Metal GPU init failed: {e}"))?,
+            )
+        } else {
+            None
+        };
+        if let Some(ref g) = gpu {
+            hw_name = g.device_name().to_owned();
+        }
+        let ncpu = if threads > 0 {
+            threads
+        } else {
+            std::thread::available_parallelism()
+                .map(|p| p.get())
+                .unwrap_or(1)
+        };
+        if !emit_json {
+            println!(
+                "Hardware: {hw_name} (Metal UMA zero-copy, fused Barrett reduce + MPS FP16->FP32 + GPU U192->FP64 CRT) vs CPU {ncpu}T faer FP64"
+            );
+            println!(
+                "{:<6} {:<8} {:>9} {:>9} {:>9} {:>9} {:>9} {:>9} {:>10} {:>10}",
+                "n",
+                "scheme",
+                "CPU-1T",
+                "CPU-NT",
+                "GPU-tot",
+                "Scale",
+                "GPU-MM",
+                "GPU-CRT",
+                "GPU-GFL/s",
+                "RelFrobErr"
+            );
+            println!("{}", "-".repeat(102));
+        }
 
         for &n in &[256usize, 512, 1024, 2048, 4096] {
             let a = make_mat(n, n, 0x100 + n as u64, true);
@@ -367,6 +566,32 @@ fn run_bench_ozaki(reps: usize) -> Result<(), Box<dyn std::error::Error>> {
 
             let (c_ref, t_cpu_1t) = faer_dgemm(&a, &b, n, n, n, faer::Parallelism::None);
             let (_, t_cpu_nt) = faer_dgemm(&a, &b, n, n, n, faer::Parallelism::Rayon(0));
+            let cpu_1t_gflops = flops / (t_cpu_1t * 1e-3) / 1e9;
+            let cpu_nt_gflops = flops / (t_cpu_nt * 1e-3) / 1e9;
+
+            let mut hw = HardwareProfile::detect().clone();
+            if let Some(ref mut g) = hw.gpu {
+                if g.runtime == GpuRuntime::Metal && g.unified_memory {
+                    // Calibrated against fused-Barrett Metal Ozaki-II + faer 12T FP64 on Apple Silicon.
+                    hw.cpu_1t_fp64_gflops = 40.0;
+                    g.ozaki_fp64_gflops = g.ozaki_fp64_gflops.max(670.0);
+                    g.cold_init_ms = 0.2;
+                }
+            }
+            let mut wl = WorkloadProfile::spice_dense_gemm(n, n, n, ncpu, gpu.is_some());
+            if gpu.is_some() {
+                wl.gpu_warm = true;
+            }
+            let auto_dec = select_device_with_profile(DeviceChoice::Auto, &wl, &hw);
+            if verbose {
+                if let Ok(ref d) = auto_dec {
+                    eprintln!("[rustspice] n={n}: {}", d.summary_line());
+                }
+            }
+            let auto_sel = auto_dec
+                .as_ref()
+                .map_or("cpu", |d| d.selected.name())
+                .to_owned();
 
             let scheme = OzakiScheme::best_for_metal_k(n);
             let label = match scheme {
@@ -375,60 +600,117 @@ fn run_bench_ozaki(reps: usize) -> Result<(), Box<dyn std::error::Error>> {
                 OzakiScheme::MetalFp16ZeroSlab19 => "M16-19",
                 _ => "other",
             };
-            let (c_gpu, t_gpu) = gpu
-                .dgemm_f64_steady(&a, &b, n, n, n, scheme, reps)
-                .map_err(|e| format!("Metal Ozaki failed at n={n}: {e}"))?;
-            let err = rel_frobenius_err(&c_gpu, &c_ref);
-            let gpu_gflops = flops / (t_gpu.total_ms * 1e-3) / 1e9;
-            let cpu_1t_gflops = flops / (t_cpu_1t * 1e-3) / 1e9;
-            let cpu_nt_gflops = flops / (t_cpu_nt * 1e-3) / 1e9;
-            println!(
-                "{:<6} {:<8} {:>7.2}ms {:>7.2}ms {:>7.2}ms {:>7.2}ms {:>7.2}ms {:>7.2}ms {:>9.1} {:>10.2e}  (1T={:.1}, NT={:.1}, vs1T={:.2}x, vsNT={:.2}x)",
-                n,
-                label,
-                t_cpu_1t,
-                t_cpu_nt,
-                t_gpu.total_ms,
-                t_gpu.scale_reduce_ms,
-                t_gpu.gemm_ms,
-                t_gpu.crt_reconstruct_ms,
-                gpu_gflops,
-                err,
-                cpu_1t_gflops,
-                cpu_nt_gflops,
-                t_cpu_1t / t_gpu.total_ms,
-                t_cpu_nt / t_gpu.total_ms,
-            );
+            if let Some(ref g) = gpu {
+                let (c_gpu, t_gpu) = g
+                    .dgemm_f64_steady(&a, &b, n, n, n, scheme, reps)
+                    .map_err(|e| format!("Metal Ozaki failed at n={n}: {e}"))?;
+                let err = rel_frobenius_err(&c_gpu, &c_ref);
+                let gpu_gflops = flops / (t_gpu.total_ms * 1e-3) / 1e9;
+                if emit_json {
+                    json_rows.push(serde_json::json!({
+                        "n": n,
+                        "scheme": label,
+                        "cpu_1t_ms": t_cpu_1t,
+                        "cpu_nt_ms": t_cpu_nt,
+                        "gpu_total_ms": t_gpu.total_ms,
+                        "scale_ms": t_gpu.scale_reduce_ms,
+                        "gpu_mm_ms": t_gpu.gemm_ms,
+                        "gpu_crt_ms": t_gpu.crt_reconstruct_ms,
+                        "cpu_1t_gflops": cpu_1t_gflops,
+                        "cpu_nt_gflops": cpu_nt_gflops,
+                        "gpu_gflops": gpu_gflops,
+                        "speedup_vs_1t": t_cpu_1t / t_gpu.total_ms,
+                        "speedup_vs_nt": t_cpu_nt / t_gpu.total_ms,
+                        "rel_frob_err": err,
+                        "auto_selected_device": auto_sel,
+                    }));
+                } else {
+                    println!(
+                        "{:<6} {:<8} {:>7.2}ms {:>7.2}ms {:>7.2}ms {:>7.2}ms {:>7.2}ms {:>7.2}ms {:>9.1} {:>10.2e}  (1T={:.1}, NT={:.1}, vs1T={:.2}x, vsNT={:.2}x, auto={})",
+                        n,
+                        label,
+                        t_cpu_1t,
+                        t_cpu_nt,
+                        t_gpu.total_ms,
+                        t_gpu.scale_reduce_ms,
+                        t_gpu.gemm_ms,
+                        t_gpu.crt_reconstruct_ms,
+                        gpu_gflops,
+                        err,
+                        cpu_1t_gflops,
+                        cpu_nt_gflops,
+                        t_cpu_1t / t_gpu.total_ms,
+                        t_cpu_nt / t_gpu.total_ms,
+                        auto_sel,
+                    );
+                }
+            } else if emit_json {
+                json_rows.push(serde_json::json!({
+                    "n": n,
+                    "scheme": label,
+                    "cpu_1t_ms": t_cpu_1t,
+                    "cpu_nt_ms": t_cpu_nt,
+                    "cpu_1t_gflops": cpu_1t_gflops,
+                    "cpu_nt_gflops": cpu_nt_gflops,
+                    "auto_selected_device": auto_sel,
+                }));
+            } else {
+                println!(
+                    "{:<6} {:<8} {:>7.2}ms {:>7.2}ms {:>9} {:>9} {:>9} {:>9} {:>9} {:>10}  (1T={:.1}, NT={:.1}, auto={})",
+                    n, label, t_cpu_1t, t_cpu_nt, "cpu-only", "-", "-", "-", "-", "-", cpu_1t_gflops, cpu_nt_gflops, auto_sel
+                );
+            }
         }
 
         // Complex 3M ZGEMM test at n = 1024 (e.g. batched multi-port .ac Schur panel)
-        println!();
-        let nc = 1024usize;
-        let ar = make_mat(nc, nc, 11, true);
-        let ai = make_mat(nc, nc, 12, true);
-        let br = make_mat(nc, nc, 13, false);
-        let bi = make_mat(nc, nc, 14, false);
-        let (zr, zi, tz) = ozaki_zgemm_3m_with(&ar, &ai, &br, &bi, nc, nc, nc, |x, y, m, n, k| {
-            gpu.dgemm_f64_steady(x, y, m, n, k, OzakiScheme::MetalFp16Slab16, 3)
-                .expect("Metal 3M ZGEMM")
+        if let Some(ref g) = gpu {
+            if !emit_json {
+                println!();
+            }
+            let nc = 1024usize;
+            let ar = make_mat(nc, nc, 11, true);
+            let ai = make_mat(nc, nc, 12, true);
+            let br = make_mat(nc, nc, 13, false);
+            let bi = make_mat(nc, nc, 14, false);
+            let (zr, zi, tz) =
+                ozaki_zgemm_3m_with(&ar, &ai, &br, &bi, nc, nc, nc, |x, y, m, n, k| {
+                    g.dgemm_f64_steady(x, y, m, n, k, OzakiScheme::MetalFp16Slab16, 3)
+                        .expect("Metal 3M ZGEMM")
+                });
+            let (p1, t_r1) = faer_dgemm(&ar, &br, nc, nc, nc, faer::Parallelism::Rayon(0));
+            let (p2, _) = faer_dgemm(&ai, &bi, nc, nc, nc, faer::Parallelism::Rayon(0));
+            let (p3, _) = faer_dgemm(&ar, &bi, nc, nc, nc, faer::Parallelism::Rayon(0));
+            let (p4, _) = faer_dgemm(&ai, &br, nc, nc, nc, faer::Parallelism::Rayon(0));
+            let ref_re: Vec<f64> = p1.iter().zip(&p2).map(|(x, y)| x - y).collect();
+            let ref_im: Vec<f64> = p3.iter().zip(&p4).map(|(x, y)| x + y).collect();
+            let err_re = rel_frobenius_err(&zr, &ref_re);
+            let err_im = rel_frobenius_err(&zi, &ref_im);
+            let zflops = 8.0 * (nc as f64).powi(3);
+            if !emit_json {
+                println!(
+                    "Complex 3M ZGEMM (n={nc}, 3x16=48 Metal GEMMs vs 4x native): GPU {:.2} ms ({:.1} eff FP64 GFLOP/s), CPU-NT ~{:.2} ms | err_re={:.2e}, err_im={:.2e}",
+                    tz.total_ms,
+                    zflops / (tz.total_ms * 1e-3) / 1e9,
+                    4.0 * t_r1,
+                    err_re,
+                    err_im
+                );
+            }
+        }
+    }
+
+    if emit_json {
+        let payload = serde_json::json!({
+            "schema": "rusteda.v1",
+            "tool": "rustspice",
+            "command": "bench-ozaki",
+            "device_requested": device.name(),
+            "hardware": hw_name,
+            "reps": reps,
+            "dgemm": json_rows,
         });
-        let (p1, t_r1) = faer_dgemm(&ar, &br, nc, nc, nc, faer::Parallelism::Rayon(0));
-        let (p2, _) = faer_dgemm(&ai, &bi, nc, nc, nc, faer::Parallelism::Rayon(0));
-        let (p3, _) = faer_dgemm(&ar, &bi, nc, nc, nc, faer::Parallelism::Rayon(0));
-        let (p4, _) = faer_dgemm(&ai, &br, nc, nc, nc, faer::Parallelism::Rayon(0));
-        let ref_re: Vec<f64> = p1.iter().zip(&p2).map(|(x, y)| x - y).collect();
-        let ref_im: Vec<f64> = p3.iter().zip(&p4).map(|(x, y)| x + y).collect();
-        let err_re = rel_frobenius_err(&zr, &ref_re);
-        let err_im = rel_frobenius_err(&zi, &ref_im);
-        let zflops = 8.0 * (nc as f64).powi(3);
-        println!(
-            "Complex 3M ZGEMM (n={nc}, 3x16=48 Metal GEMMs vs 4x native): GPU {:.2} ms ({:.1} eff FP64 GFLOP/s), CPU-NT ~{:.2} ms | err_re={:.2e}, err_im={:.2e}",
-            tz.total_ms,
-            zflops / (tz.total_ms * 1e-3) / 1e9,
-            4.0 * t_r1,
-            err_re,
-            err_im
-        );
+        println!("{}", serde_json::to_string_pretty(&payload)?);
+        return Ok(());
     }
 
     // SPICE 10^8 intra-row dynamic-range skew experiment (ETH Section VIII-E)
@@ -596,12 +878,16 @@ fn report_diagnostics(diags: &[Diagnostic]) -> usize {
 fn run_deck(
     netlist: &std::path::Path,
     backend: &str,
+    device_requested: DeviceChoice,
+    device_selected: &str,
     osdi: &[PathBuf],
     osdi_time_invariant: bool,
     raw: Option<&std::path::Path>,
     stats_path: Option<&std::path::Path>,
     internal_points: bool,
     strict: bool,
+    emit_json: bool,
+    quiet: bool,
     limits: &ResourceLimits,
 ) -> Result<(), Box<dyn std::error::Error>> {
     if let Some(r) = raw {
@@ -618,6 +904,7 @@ fn run_deck(
         &mut stats,
         internal_points,
         strict,
+        emit_json || quiet,
         limits,
     );
     stats.peak_rss_kib = peak_rss_kib();
@@ -632,6 +919,19 @@ fn run_deck(
             }
         }
     }
+    if result.is_ok() && emit_json {
+        let payload = serde_json::json!({
+            "schema": "rusteda.v1",
+            "tool": "rustspice",
+            "command": "run",
+            "netlist": netlist.display().to_string(),
+            "device_requested": device_requested.name(),
+            "device_selected": device_selected,
+            "backend": backend,
+            "stats": stats,
+        });
+        println!("{}", serde_json::to_string_pretty(&payload)?);
+    }
     result
 }
 
@@ -645,6 +945,7 @@ fn run_deck_inner(
     stats: &mut RunStats,
     internal_points: bool,
     strict: bool,
+    suppress_stdout: bool,
     limits: &ResourceLimits,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let backend_arc = select_backend(backend)?;
@@ -676,13 +977,15 @@ fn run_deck_inner(
     stats.compile_us = Some(compile_us);
     stats.solver_kind = Some(format!("{:?}", sim.linear_solver.kind));
 
-    println!(
-        "=== RustSpice Simulation: {} (Backend: {}, Solver: {:?}, Compile: {:.1} us) ===",
-        sim.netlist.title,
-        sim.backend.backend_name(),
-        sim.linear_solver.kind,
-        compile_us
-    );
+    if !suppress_stdout {
+        println!(
+            "=== RustSpice Simulation: {} (Backend: {}, Solver: {:?}, Compile: {:.1} us) ===",
+            sim.netlist.title,
+            sim.backend.backend_name(),
+            sim.linear_solver.kind,
+            compile_us
+        );
+    }
 
     let (labels, cols) = mna_labels(&sim);
     let mut raw_out = raw.map(raw_out::RawOut::new);
@@ -697,13 +1000,15 @@ fn run_deck_inner(
                 let t_run = Instant::now();
                 let res = sim.run_dc_op()?;
                 let run_us = t_run.elapsed().as_secs_f64() * 1e6;
-                println!(
-                    "[DC OP] Converged in {} iterations ({:.1} us, max residual = {:.3e} A)",
-                    res.iterations, run_us, res.max_residual
-                );
-                for node_id in 1..sim.netlist.node_names.len().min(16) {
-                    let name = &sim.netlist.node_names[node_id];
-                    println!("  V({name}) = {:.9} V", res.solution[node_id - 1]);
+                if !suppress_stdout {
+                    println!(
+                        "[DC OP] Converged in {} iterations ({:.1} us, max residual = {:.3e} A)",
+                        res.iterations, run_us, res.max_residual
+                    );
+                    for node_id in 1..sim.netlist.node_names.len().min(16) {
+                        let name = &sim.netlist.node_names[node_id];
+                        println!("  V({name}) = {:.9} V", res.solution[node_id - 1]);
+                    }
                 }
                 stats.analyses.push(AnalysisStat {
                     analysis: "op",
@@ -739,13 +1044,15 @@ fn run_deck_inner(
                 };
                 let res = sim.run_dc_analysis(&inner, outer.as_ref())?;
                 let run_us = t_run.elapsed().as_secs_f64() * 1e6;
-                println!(
-                    "[DC Sweep] {} points on `{}` ({} total NR iterations, {:.1} us)",
-                    res.sweep_values.len(),
-                    source_name,
-                    res.total_iterations,
-                    run_us
-                );
+                if !suppress_stdout {
+                    println!(
+                        "[DC Sweep] {} points on `{}` ({} total NR iterations, {:.1} us)",
+                        res.sweep_values.len(),
+                        source_name,
+                        res.total_iterations,
+                        run_us
+                    );
+                }
                 let n = res.sweep_values.len() as u64;
                 stats.analyses.push(AnalysisStat {
                     analysis: "dc",
@@ -824,16 +1131,18 @@ fn run_deck_inner(
                 };
                 // the encoding and writing of the rows is booked as `write_us`, as when the rawfile was written last
                 let run_us = (t_run.elapsed().as_secs_f64() * 1e6 - write_us).max(0.0);
-                println!(
-                    "[Transient] {} time points up to {:.3e}s ({} steps, {} rejected, {} NR iters, {} LU factorizations, {:.1} us)",
-                    res.rows,
-                    tstop,
-                    res.accepted_steps,
-                    res.rejected_steps,
-                    res.total_nr_iterations,
-                    res.lu_factorizations,
-                    run_us
-                );
+                if !suppress_stdout {
+                    println!(
+                        "[Transient] {} time points up to {:.3e}s ({} steps, {} rejected, {} NR iters, {} LU factorizations, {:.1} us)",
+                        res.rows,
+                        tstop,
+                        res.accepted_steps,
+                        res.rejected_steps,
+                        res.total_nr_iterations,
+                        res.lu_factorizations,
+                        run_us
+                    );
+                }
                 let n = res.rows as u64;
                 stats.analyses.push(AnalysisStat {
                     analysis: "tran",
@@ -853,13 +1162,15 @@ fn run_deck_inner(
                 let t_run = Instant::now();
                 let res = sim.run_ac(sweep, points, fstart, fstop)?;
                 let run_us = t_run.elapsed().as_secs_f64() * 1e6;
-                println!(
-                    "[AC Sweep] {} frequency points from {:.3e} Hz to {:.3e} Hz ({:.1} us)",
-                    res.frequencies.len(),
-                    fstart,
-                    fstop,
-                    run_us
-                );
+                if !suppress_stdout {
+                    println!(
+                        "[AC Sweep] {} frequency points from {:.3e} Hz to {:.3e} Hz ({:.1} us)",
+                        res.frequencies.len(),
+                        fstart,
+                        fstop,
+                        run_us
+                    );
+                }
                 let n = res.frequencies.len() as u64;
                 stats.analyses.push(AnalysisStat {
                     analysis: "ac",
@@ -896,15 +1207,17 @@ fn run_deck_inner(
                 let res =
                     sim.run_noise(out_pos, out_neg, &input_src, sweep, points, fstart, fstop)?;
                 let run_us = t_run.elapsed().as_secs_f64() * 1e6;
-                println!(
-                    "[Noise] {} frequency points ({:.3e}..{:.3e} Hz, onoise_total = {:.4e} V, inoise_total = {:.4e} V, {:.1} us)",
-                    res.frequencies.len(),
-                    fstart,
-                    fstop,
-                    res.onoise_total,
-                    res.inoise_total,
-                    run_us
-                );
+                if !suppress_stdout {
+                    println!(
+                        "[Noise] {} frequency points ({:.3e}..{:.3e} Hz, onoise_total = {:.4e} V, inoise_total = {:.4e} V, {:.1} us)",
+                        res.frequencies.len(),
+                        fstart,
+                        fstop,
+                        res.onoise_total,
+                        res.inoise_total,
+                        run_us
+                    );
+                }
                 let n = res.frequencies.len() as u64;
                 stats.analyses.push(AnalysisStat {
                     analysis: "noise",

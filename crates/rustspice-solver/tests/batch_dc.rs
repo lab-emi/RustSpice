@@ -708,3 +708,93 @@ fn cuda_kernel_matches_cpu_ref() {
         );
     }
 }
+
+#[cfg(target_os = "macos")]
+#[test]
+fn metal_kernel_matches_cpu_ref() {
+    use rustspice_backend_metal::MetalBatchSolver;
+
+    let gpu = MetalBatchSolver::new().expect("Metal GPU device available on macOS");
+    eprintln!("Metal GPU: {}", gpu.device_name());
+    for (name, c, inputs) in [
+        ("cascade", cascade(32), supply_corners(2000)),
+        ("mesh", mesh(40, 7), mesh_corners(&mesh(40, 7), 1000, 13)),
+        ("inverter chain", inverter_chain(20), chain_corners(1000)),
+        (
+            "amplifier",
+            amplifier(),
+            amplifier_corners(&amplifier(), 1000, 19),
+        ),
+    ] {
+        let sim = Simulator::from_spice(&c.deck()).unwrap();
+        let (plan, params) = sim.batch_dc_plan(&inputs).unwrap();
+        let n = inputs.len();
+        let reference = solve_cpu_ref(&plan, &params, n);
+        let whole = gpu
+            .solve_plan(
+                plan.pu(),
+                plan.pf(),
+                plan.dim(),
+                plan.num_params(),
+                plan.workspace_slots(),
+                &params,
+                n,
+                None,
+            )
+            .unwrap();
+        let budget = 300 * 8 * (plan.workspace_slots() + plan.num_params() + 1);
+        let chunked = gpu
+            .solve_plan(
+                plan.pu(),
+                plan.pf(),
+                plan.dim(),
+                plan.num_params(),
+                plan.workspace_slots(),
+                &params,
+                n,
+                Some(budget),
+            )
+            .unwrap();
+        assert_eq!(whole.status, chunked.status);
+        assert_eq!(whole.x, chunked.x, "chunking must not change any bit");
+        let mut worst = 0.0f64;
+        let mut differ = 0;
+        let dim = plan.dim();
+        for (k, input) in inputs.iter().enumerate() {
+            if whole.status[k] != reference.status[k] {
+                if differ < 2 {
+                    eprintln!(
+                        "  diff {name} k={k}: metal=(st={}, it={}) ref=(st={}, it={}) x0={:?}",
+                        whole.status[k],
+                        whole.iterations[k],
+                        reference.status[k],
+                        reference.iterations[k],
+                        &whole.x[k * dim..(k * dim + dim.min(6))]
+                    );
+                }
+                differ += 1;
+                continue;
+            }
+            if whole.status[k] == status::CONVERGED {
+                let slice = &whole.x[k * dim..(k + 1) * dim];
+                worst = worst.max(assert_close(
+                    &format!("metal {name} corner {k}"),
+                    slice,
+                    reference.corner(k),
+                    1e-10,
+                ));
+                check_kcl(&sim, &c.with(&input.overrides), slice);
+            }
+        }
+        assert!(
+            differ <= n / 100,
+            "{name}: {differ} corners ended with a different status on Metal"
+        );
+        // Also exercise the full `Simulator::run_batch_dc_op_with(..., BatchDcEngine::Metal)` path
+        let run = sim
+            .run_batch_dc_op_with(&inputs[..64], BatchDcEngine::Metal(&gpu))
+            .unwrap();
+        assert!(run.unsupported.is_none());
+        eprintln!("Metal {name}: {n} corners, {differ} status diffs, max rel diff {worst:e}");
+    }
+}
