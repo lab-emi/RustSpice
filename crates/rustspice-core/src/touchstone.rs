@@ -394,8 +394,20 @@ impl TouchstoneNetwork {
             if z_ser.re.is_finite() && z_ser.re > 0.0 {
                 let r_dc = z_ser.re.max(1.0e-3);
                 let g_ser = 1.0 / r_dc;
-                let g_sh1 = (y11.re + y12.re).max(0.0);
-                let g_sh2 = (y22.re + y12.re).max(0.0);
+                // Capacitive shunt branches (Im(Y_sh) > 0, e.g. oxide/substrate coupling of an
+                // insulated spiral or microstrip at GHz) are open circuits at DC (G_dc = 0).
+                let y_sh1 = y11 + y12;
+                let y_sh2 = y22 + y12;
+                let g_sh1 = if y_sh1.im > 0.0 {
+                    0.0
+                } else {
+                    y_sh1.re.max(0.0)
+                };
+                let g_sh2 = if y_sh2.im > 0.0 {
+                    0.0
+                } else {
+                    y_sh2.re.max(0.0)
+                };
                 return vec![g_ser + g_sh1, -g_ser, -g_ser, g_ser + g_sh2];
             }
         }
