@@ -19,7 +19,7 @@ pub mod nonlinear;
 pub mod simulator;
 pub mod transient;
 
-pub use ac::{AcResult, NoiseResult};
+pub use ac::{AcResult, NPortSAdjoint, NoiseResult, SpResult};
 pub use adjoint::{AdjointGradientResult, AdjointSensitivityEngine, ParameterGradSpec};
 pub use batch_dc::{BatchDcEngine, BatchDcRun};
 pub use linear::{AdaptiveSparseSolver, LinearSolverKind};

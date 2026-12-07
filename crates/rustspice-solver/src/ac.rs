@@ -27,12 +27,15 @@ use faer::{Mat, Parallelism};
 use rustspice_core::{
     AcSweepType, CompiledTopology, ComputeBackend, DeviceSoaBuffer, SimError, SimResult,
 };
+use serde::Serialize;
 
 use crate::linear::AdaptiveSparseSolver;
 use crate::nonlinear::NonlinearSolver;
 
 /// Boltzmann constant (J/K, SI 2019 / ngspice-47).
 const K_BOLTZMANN: f64 = 1.380_649e-23;
+/// IEEE standard reference noise temperature $T_0 = 290.0\text{ K}$.
+const T0_NOISE_K: f64 = 290.0;
 /// Elementary charge (C, SI 2019 / ngspice-47).
 const Q_ELECTRON: f64 = 1.602_176_634e-19;
 
@@ -58,6 +61,46 @@ pub struct NoiseResult {
     pub onoise_total: f64,
     /// Integrated total RMS input-referred noise over $[f_{\text{start}}, f_{\text{stop}}]$ (V or A).
     pub inoise_total: f64,
+}
+
+/// Exact analytical circuit sensitivity $\partial S_{q,p}(\omega) / \partial Y_{\text{EM}}^{(k)}[a,b]$
+/// of every circuit S-parameter with respect to every entry of Touchstone N-port block `name`.
+#[derive(Clone, Debug, Serialize)]
+pub struct NPortSAdjoint {
+    pub name: String,
+    pub block_ports: usize,
+    /// Row-major `[s_row * circuit_ports + s_col][em_row * block_ports + em_col] = (re, im)`.
+    pub ds_dy: Vec<Vec<(f64, f64)>>,
+}
+
+/// Output of a multi-port RF S-parameter, Rollett stability, Noise Figure, and EM-adjoint `.sp` analysis.
+#[derive(Clone, Debug, Serialize)]
+pub struct SpResult {
+    /// Sweep frequencies in Hz.
+    pub frequencies: Vec<f64>,
+    /// Number of circuit RF ports $N \ge 1$.
+    pub num_ports: usize,
+    /// Per-port reference impedance $Z_{0,p}$ ($\Omega$).
+    pub z0_ohm: Vec<f64>,
+    /// Row-major $N \times N$ complex S-parameter matrices `[freq_idx][r * N + c] = (re, im)`.
+    pub s_matrices: Vec<Vec<(f64, f64)>>,
+    /// 2-port Rollett stability factor $K(f)$ (empty if `num_ports != 2`).
+    pub rollett_k: Vec<f64>,
+    /// 2-port stability measure $B_{1f}(f) = 1 + |S_{11}|^2 - |S_{22}|^2 - |\Delta|^2$.
+    pub b1f: Vec<f64>,
+    /// 2-port Maximum Available / Stable Gain (dB).
+    pub mag_msg_db: Vec<f64>,
+    /// 2-port 50-Ohm Noise Figure $\text{NF}(f)$ (dB, empty if `donoise == false` or `num_ports != 2`).
+    pub nf_db: Vec<f64>,
+    /// 2-port Minimum Noise Figure $\text{NF}_{\min}(f)$ (dB).
+    pub nf_min_db: Vec<f64>,
+    /// 2-port Equivalent Noise Resistance $R_n(f)$ ($\Omega$).
+    pub rn_ohm: Vec<f64>,
+    /// 2-port Optimal Source Reflection Coefficient $\Gamma_{\text{opt}}(f) = (\text{re}, \text{im})$.
+    pub gamma_opt: Vec<(f64, f64)>,
+    /// Optional per-frequency exact circuit adjoint $\partial S / \partial Y_{\text{EM}}(\omega)$
+    /// for every Touchstone N-port block in the netlist (`[freq_idx][block_idx]`).
+    pub em_adjoints: Vec<Vec<NPortSAdjoint>>,
 }
 
 /// Generates the SPICE frequency grid for `.ac` and `.noise` sweeps.
@@ -145,9 +188,18 @@ struct ComplexAcSystem {
     lu_stack: GlobalPodBuffer,
     solve_stack: GlobalPodBuffer,
     rhs_mat: Mat<c64>,
-    /// Transmission line dynamic entry index maps (updated per frequency).
+    /// Transmission line & Touchstone `.sNp` dynamic entry index maps (updated per frequency).
     tline_slots: Vec<TlineAcSlots>,
     ltra_slots: Vec<LtraAcSlots>,
+    nport_slots: Vec<TouchstoneAcSlots>,
+}
+
+struct TouchstoneAcSlots {
+    name: String,
+    ports: Vec<(usize, usize)>,
+    network: std::sync::Arc<rustspice_core::TouchstoneNetwork>,
+    /// For each `(p * n + q)` entry of $Y_{\text{EM}}(\omega)$, list of `(csc_slot_idx, sign)` pairs.
+    entry_slots: Vec<Vec<(usize, f64)>>,
 }
 
 struct TlineAcSlots {
@@ -177,6 +229,15 @@ struct LtraAcSlots {
 impl ComplexAcSystem {
     /// Builds the unified `G ∪ C` sparse structure at DC operating point `x_op`.
     fn assemble(topology: &mut CompiledTopology, x_op: &[f64]) -> SimResult<Self> {
+        Self::assemble_with_ports(topology, x_op, &[])
+    }
+
+    /// Builds the unified `G ∪ C` sparse structure with optional RF port terminations `(branch_idx, z0)`.
+    fn assemble_with_ports(
+        topology: &mut CompiledTopology,
+        x_op: &[f64],
+        rf_ports: &[(usize, f64)],
+    ) -> SimResult<Self> {
         let dim = topology.soa.mna_dim;
         let mut entries: Vec<BTreeMap<usize, (f64, f64)>> = vec![BTreeMap::new(); dim];
 
@@ -364,6 +425,36 @@ impl ComplexAcSystem {
             entries[lt.br2].entry(lt.br2).or_insert((0.0, 0.0));
         }
 
+        // 8b. Reserve structural entries for Touchstone `.sNp` N-port devices and remove their
+        //     static DC conductance stamp `dc_g` from `g_base` so `factorize_at(omega)` stamps exact `Y_EM(omega)`.
+        for np in &soa.ext.touchstone_nports {
+            let n = np.ports.len();
+            for p in 0..n {
+                let (rp, rn) = np.ports[p];
+                for q in 0..n {
+                    let (cp, cn) = np.ports[q];
+                    let g_dc = np.dc_g[p * n + q];
+                    if rp > 0 && cp > 0 {
+                        entries[cp - 1].entry(rp - 1).or_insert((0.0, 0.0)).0 -= g_dc;
+                    }
+                    if rp > 0 && cn > 0 {
+                        entries[cn - 1].entry(rp - 1).or_insert((0.0, 0.0)).0 += g_dc;
+                    }
+                    if rn > 0 && cp > 0 {
+                        entries[cp - 1].entry(rn - 1).or_insert((0.0, 0.0)).0 += g_dc;
+                    }
+                    if rn > 0 && cn > 0 {
+                        entries[cn - 1].entry(rn - 1).or_insert((0.0, 0.0)).0 -= g_dc;
+                    }
+                }
+            }
+        }
+
+        // 8c. Stamp RF port Thevenin termination `-Z0` onto `(br, br)` (`V+ - V- - Z0 * I_src = V_th`).
+        for &(br, z0) in rf_ports {
+            entries[br].entry(br).or_insert((0.0, 0.0)).0 -= z0;
+        }
+
         // Flatten BTreeMap columns into sorted CSC arrays.
         let mut col_ptr = Vec::with_capacity(dim + 1);
         let mut row_idx = Vec::new();
@@ -437,6 +528,36 @@ impl ComplexAcSystem {
             });
         }
 
+        let mut nport_slots = Vec::with_capacity(soa.ext.touchstone_nports.len());
+        for np in &soa.ext.touchstone_nports {
+            let n = np.ports.len();
+            let mut entry_slots = Vec::with_capacity(n * n);
+            for &(rp, rn) in &np.ports {
+                for &(cp, cn) in &np.ports {
+                    let mut slots = Vec::with_capacity(4);
+                    if rp > 0 && cp > 0 {
+                        slots.push((find_slot(rp - 1, cp - 1), 1.0));
+                    }
+                    if rp > 0 && cn > 0 {
+                        slots.push((find_slot(rp - 1, cn - 1), -1.0));
+                    }
+                    if rn > 0 && cp > 0 {
+                        slots.push((find_slot(rn - 1, cp - 1), -1.0));
+                    }
+                    if rn > 0 && cn > 0 {
+                        slots.push((find_slot(rn - 1, cn - 1), 1.0));
+                    }
+                    entry_slots.push(slots);
+                }
+            }
+            nport_slots.push(TouchstoneAcSlots {
+                name: np.name.clone(),
+                ports: np.ports.clone(),
+                network: std::sync::Arc::clone(&np.network),
+                entry_slots,
+            });
+        }
+
         let sym_ref = SymbolicSparseColMatRef::new_checked(dim, dim, &col_ptr, None, &row_idx);
         let symbolic = factorize_symbolic_lu(sym_ref, LuSymbolicParams::default())
             .map_err(|_| SimError::SingularMatrix { index: 0 })?;
@@ -462,6 +583,7 @@ impl ComplexAcSystem {
             rhs_mat: Mat::zeros(dim, 1),
             tline_slots,
             ltra_slots,
+            nport_slots,
         })
     }
 
@@ -509,6 +631,18 @@ impl ComplexAcSystem {
             }
             self.values[lt.eq2_i1] = c64::new(1.0, 0.0);
             self.values[lt.eq2_i2] = cosh_gl;
+        }
+
+        // Stamp frequency-dependent linear Touchstone `.sNp` admittance matrices `Y_EM(f)`
+        let freq_hz = omega / (2.0 * std::f64::consts::PI);
+        for np in &self.nport_slots {
+            let y_mat = np.network.eval_y(freq_hz);
+            for (k, &(yr, yi)) in y_mat.iter().enumerate() {
+                let yv = c64::new(yr, yi);
+                for &(slot, sgn) in &np.entry_slots[k] {
+                    self.values[slot] += yv * c64::new(sgn, 0.0);
+                }
+            }
         }
 
         let sym_ref = SymbolicSparseColMatRef::new_checked(
@@ -824,6 +958,328 @@ pub fn solve_noise_analysis(
     })
 }
 
+/// Runs a multi-port small-signal S-parameter (`.sp`), Rollett stability ($K$, $B_{1f}$, MAG/MSG),
+/// exact adjoint RF Noise Figure ($\text{NF}$, $\text{NF}_{\min}$, $R_n$, $\Gamma_{\text{opt}}$),
+/// and optional frequency-domain circuit adjoint ($\partial S / \partial Y_{\text{EM}}$) analysis.
+#[allow(clippy::too_many_arguments)]
+pub fn solve_sp_analysis(
+    topology: &mut CompiledTopology,
+    backend: &dyn ComputeBackend,
+    linear_solver: &mut AdaptiveSparseSolver,
+    nonlinear_solver: &mut NonlinearSolver,
+    sweep: AcSweepType,
+    points: usize,
+    fstart: f64,
+    fstop: f64,
+    donoise: bool,
+    compute_em_adjoint: bool,
+    temp_kelvin: f64,
+) -> SimResult<SpResult> {
+    let freqs = build_frequency_grid(
+        sweep,
+        points,
+        fstart,
+        fstop,
+        nonlinear_solver.limits.max_points,
+    )?;
+
+    // 1. Discover RF ports sorted by 1-based `portnum`.
+    let mut rf_ports: Vec<(usize, usize, usize, usize, f64)> = Vec::new();
+    for i in 0..topology.soa.vsrc_names.len() {
+        if let Some(pnum) = topology.soa.vsrc_portnum.get(i).copied().flatten() {
+            let z0 = topology.soa.vsrc_z0.get(i).copied().unwrap_or(50.0);
+            rf_ports.push((
+                pnum,
+                topology.soa.vsrc_n_pos[i],
+                topology.soa.vsrc_n_neg[i],
+                topology.soa.vsrc_branch_idx[i],
+                z0,
+            ));
+        }
+    }
+    rf_ports.sort_by_key(|&(pnum, _, _, _, _)| pnum);
+    let n_ports = rf_ports.len();
+    if n_ports == 0 {
+        return Err(SimError::TopologyError(
+            "`.sp` analysis requires at least one RF port (`V... portnum 1 z0 50` or `P1 ...`)"
+                .to_string(),
+        ));
+    }
+
+    // 2. Solve DC operating point (RF ports hold their DC value during `.op`, matching ngspice).
+    let op = nonlinear_solver.solve_dc_op(topology, backend, linear_solver)?;
+    let dim = topology.soa.mna_dim;
+
+    // 3. Assemble complex MNA system with RF port Thevenin impedances `V+ - V- - Z0 * I_src = V_th`.
+    let port_terms: Vec<(usize, f64)> =
+        rf_ports.iter().map(|&(_, _, _, br, z0)| (br, z0)).collect();
+    let mut sys = ComplexAcSystem::assemble_with_ports(topology, &op.solution, &port_terms)?;
+
+    let z0_ohm: Vec<f64> = rf_ports.iter().map(|&(_, _, _, _, z0)| z0).collect();
+    let need_noise = donoise && n_ports == 2;
+    let need_adjoints = need_noise || (compute_em_adjoint && !sys.nport_slots.is_empty());
+
+    let white_sources = if need_noise {
+        collect_white_noise_sources(&topology.soa, &op.solution, temp_kelvin)
+    } else {
+        Vec::new()
+    };
+
+    // Prebuild forward RHS vectors (unit incident wave `a_p = 1` -> `V_th,p = 2 * sqrt(Z0_p)`)
+    // and outgoing-wave adjoint selector vectors `c_q` (`b_q = (V_q+ - V_q- + Z0_q * I_src_q) / (2 * sqrt(Z0_q))`).
+    let mut rhs_fwd: Vec<Vec<c64>> = Vec::with_capacity(n_ports);
+    let mut rhs_adj: Vec<Vec<c64>> = Vec::with_capacity(n_ports);
+    for &(_, np, nn, br, z0) in &rf_ports {
+        let mut rf = vec![c64::new(0.0, 0.0); dim];
+        let sq = z0.sqrt();
+        rf[br] = c64::new(2.0 * sq, 0.0);
+        rhs_fwd.push(rf);
+
+        let mut ra = vec![c64::new(0.0, 0.0); dim];
+        let inv_2sq = 0.5 / sq;
+        if np > 0 {
+            ra[np - 1] += c64::new(inv_2sq, 0.0);
+        }
+        if nn > 0 {
+            ra[nn - 1] -= c64::new(inv_2sq, 0.0);
+        }
+        ra[br] += c64::new(0.5 * sq, 0.0);
+        rhs_adj.push(ra);
+    }
+
+    let mut s_matrices = Vec::with_capacity(freqs.len());
+    let mut rollett_k = Vec::new();
+    let mut b1f_vec = Vec::new();
+    let mut mag_msg_db = Vec::new();
+    let mut nf_db = Vec::new();
+    let mut nf_min_db = Vec::new();
+    let mut rn_ohm = Vec::new();
+    let mut gamma_opt = Vec::new();
+    let mut em_adjoints = Vec::new();
+
+    let mut x_fwd: Vec<Vec<(f64, f64)>> = vec![vec![(0.0, 0.0); dim]; n_ports];
+    let mut lam_adj: Vec<Vec<c64>> = vec![vec![c64::new(0.0, 0.0); dim]; n_ports];
+
+    let node_diff_x = |x: &[(f64, f64)], p: usize, n: usize| -> c64 {
+        let vp = if p > 0 { x[p - 1] } else { (0.0, 0.0) };
+        let vn = if n > 0 { x[n - 1] } else { (0.0, 0.0) };
+        c64::new(vp.0 - vn.0, vp.1 - vn.1)
+    };
+    let node_diff_lam = |lam: &[c64], p: usize, n: usize| -> c64 {
+        let lp = if p > 0 {
+            lam[p - 1]
+        } else {
+            c64::new(0.0, 0.0)
+        };
+        let ln = if n > 0 {
+            lam[n - 1]
+        } else {
+            c64::new(0.0, 0.0)
+        };
+        lp - ln
+    };
+
+    for &f in &freqs {
+        let omega = 2.0 * std::f64::consts::PI * f;
+        sys.factorize_at(omega)?;
+
+        // Forward triangular solves: column `p` of `S(omega)` from `a_p = 1`.
+        let mut s_mat = vec![(0.0_f64, 0.0_f64); n_ports * n_ports];
+        for p in 0..n_ports {
+            sys.solve_forward(&rhs_fwd[p], &mut x_fwd[p])?;
+            for q in 0..n_ports {
+                let (_, np, nn, br, z0) = rf_ports[q];
+                let sq = z0.sqrt();
+                let vq = node_diff_x(&x_fwd[p], np, nn);
+                let iq = c64::new(x_fwd[p][br].0, x_fwd[p][br].1);
+                let bq = (vq + iq * c64::new(z0, 0.0)) * c64::new(0.5 / sq, 0.0);
+                s_mat[q * n_ports + p] = (bq.re, bq.im);
+            }
+        }
+
+        // Adjoint transpose solves (shared for BOTH RF Noise Figure AND exact `dS/dY_EM`!).
+        if need_adjoints {
+            for q in 0..n_ports {
+                sys.solve_transpose(&rhs_adj[q], &mut lam_adj[q])?;
+            }
+        }
+
+        if n_ports == 2 {
+            let s11 = c64::new(s_mat[0].0, s_mat[0].1);
+            let s12 = c64::new(s_mat[1].0, s_mat[1].1);
+            let s21 = c64::new(s_mat[2].0, s_mat[2].1);
+            let s22 = c64::new(s_mat[3].0, s_mat[3].1);
+            let delta = s11 * s22 - s12 * s21;
+            let s11_sq = s11.re * s11.re + s11.im * s11.im;
+            let s22_sq = s22.re * s22.re + s22.im * s22.im;
+            let del_sq = delta.re * delta.re + delta.im * delta.im;
+            let s12_mag = s12.re.hypot(s12.im);
+            let s21_mag = s21.re.hypot(s21.im);
+            let denom = 2.0 * s12_mag * s21_mag;
+            let k_val = if denom > 1e-30 {
+                (1.0 - s11_sq - s22_sq + del_sq) / denom
+            } else {
+                f64::INFINITY
+            };
+            let b1f_val = 1.0 + s11_sq - s22_sq - del_sq;
+            let gain_lin = if s12_mag > 1e-30 {
+                let msg = s21_mag / s12_mag;
+                if k_val >= 1.0 && k_val.is_finite() {
+                    msg * (k_val - (k_val * k_val - 1.0).max(0.0).sqrt())
+                } else {
+                    msg
+                }
+            } else {
+                s21_mag * s21_mag
+            };
+            rollett_k.push(k_val);
+            b1f_vec.push(b1f_val);
+            mag_msg_db.push(10.0 * gain_lin.max(1e-30).log10());
+
+            if need_noise {
+                // Accumulate exact 2x2 normalized outgoing noise wave correlation matrix
+                // `C_S[i,j] = <b_{n,i} b_{n,j}^*> / (k_B * T_0)` via adjoint transfer functions!
+                let mut c11 = 0.0_f64;
+                let mut c22 = 0.0_f64;
+                let mut c12 = c64::new(0.0, 0.0);
+                let inv_kt0 = 1.0 / (K_BOLTZMANN * T0_NOISE_K);
+
+                let mut accum_uncorr = |p: usize, n: usize, s_i: f64| {
+                    let d1 = node_diff_lam(&lam_adj[0], p, n);
+                    let d2 = node_diff_lam(&lam_adj[1], p, n);
+                    let w = s_i * inv_kt0;
+                    c11 += (d1.re * d1.re + d1.im * d1.im) * w;
+                    c22 += (d2.re * d2.re + d2.im * d2.im) * w;
+                    // d1 * conj(d2)
+                    c12 += c64::new(d1.re * d2.re + d1.im * d2.im, d1.im * d2.re - d1.re * d2.im)
+                        * c64::new(w, 0.0);
+                };
+
+                for &(p, n, s_i) in &white_sources {
+                    accum_uncorr(p, n, s_i);
+                }
+                for dev in &mut topology.soa.ext.osdi {
+                    for (p, n, s_i) in dev.eval_noise(&op.solution, f)? {
+                        accum_uncorr(p, n, s_i);
+                    }
+                }
+                // Nyquist-Twiss thermal noise of passive Touchstone `.sNp` networks:
+                // `C_I = 4 k_B T_circuit * Re(Y_EM(omega))` -> `lam_i^T * C_I * conj(lam_j)`.
+                let four_kt_norm = 4.0 * (temp_kelvin / T0_NOISE_K);
+                for np in &sys.nport_slots {
+                    let m = np.ports.len();
+                    let y_mat = np.network.eval_y(f);
+                    let mut d1_v = Vec::with_capacity(m);
+                    let mut d2_v = Vec::with_capacity(m);
+                    for &(pp, pn) in &np.ports {
+                        d1_v.push(node_diff_lam(&lam_adj[0], pp, pn));
+                        d2_v.push(node_diff_lam(&lam_adj[1], pp, pn));
+                    }
+                    for a in 0..m {
+                        for b in 0..m {
+                            let g_ab = 0.5 * (y_mat[a * m + b].0 + y_mat[b * m + a].0);
+                            if g_ab == 0.0 {
+                                continue;
+                            }
+                            let w = four_kt_norm * g_ab;
+                            let d1a = d1_v[a];
+                            let d1b = d1_v[b];
+                            let d2a = d2_v[a];
+                            let d2b = d2_v[b];
+                            c11 += (d1a.re * d1b.re + d1a.im * d1b.im) * w;
+                            c22 += (d2a.re * d2b.re + d2a.im * d2b.im) * w;
+                            c12 += c64::new(
+                                d1a.re * d2b.re + d1a.im * d2b.im,
+                                d1a.im * d2b.re - d1a.re * d2b.im,
+                            ) * c64::new(w, 0.0);
+                        }
+                    }
+                }
+
+                // Exact closed-form wave-correlation noise parameters (Wedge & Rutledge 1992):
+                let s21_sq = (s21_mag * s21_mag).max(1e-30);
+                let f_50 = (1.0 + c22 / s21_sq).max(1.0);
+                let alpha = c22;
+                let s11_conj = c64::new(s11.re, -s11.im);
+                let cross = c12 * s21 * s11_conj;
+                let beta = (c11 * s21_sq + c22 * s11_sq - 2.0 * cross.re).max(0.0);
+                let gamma = c12 * s21 - c64::new(c22, 0.0) * s11;
+                let g_mag = gamma.re.hypot(gamma.im);
+                let (f_min, g_opt) = if g_mag > 1e-30 && (alpha + beta) > 2.0 * g_mag {
+                    let eta = (alpha + beta) / (2.0 * g_mag);
+                    let r_opt = (eta - (eta * eta - 1.0).max(0.0).sqrt()).clamp(0.0, 0.999_999);
+                    let f_m = 1.0
+                        + ((alpha + beta * r_opt * r_opt - 2.0 * g_mag * r_opt)
+                            / (s21_sq * (1.0 - r_opt * r_opt)))
+                            .max(0.0);
+                    let g_opt_c = c64::new(-r_opt * gamma.re / g_mag, r_opt * gamma.im / g_mag);
+                    (f_m.min(f_50), (g_opt_c.re, g_opt_c.im))
+                } else {
+                    (f_50, (0.0, 0.0))
+                };
+                let rn = (z0_ohm[0] / (4.0 * s21_sq)) * (alpha + beta - 2.0 * gamma.re).max(0.0);
+                nf_db.push(10.0 * f_50.log10());
+                nf_min_db.push(10.0 * f_min.max(1.0).log10());
+                rn_ohm.push(rn);
+                gamma_opt.push(g_opt);
+            }
+        }
+
+        // Exact frequency-domain circuit adjoint w.r.t. every Touchstone EM block `Y_EM(omega)`:
+        // `dS_{q,p} / dY_EM[a,b] = -(lam_q[a+] - lam_q[a-]) * (x_p[b+] - x_p[b-])`
+        if compute_em_adjoint && !sys.nport_slots.is_empty() {
+            let mut per_block = Vec::with_capacity(sys.nport_slots.len());
+            for np in &sys.nport_slots {
+                let m = np.ports.len();
+                let mut ds_dy = Vec::with_capacity(n_ports * n_ports);
+                for lam_q in &lam_adj {
+                    let mut lam_p = Vec::with_capacity(m);
+                    for &(ap, an) in &np.ports {
+                        lam_p.push(node_diff_lam(lam_q, ap, an));
+                    }
+                    for x_p_vec in &x_fwd {
+                        let mut x_p = Vec::with_capacity(m);
+                        for &(bp, bn) in &np.ports {
+                            x_p.push(node_diff_x(x_p_vec, bp, bn));
+                        }
+                        let mut mat = Vec::with_capacity(m * m);
+                        for &la in &lam_p {
+                            for &xb in &x_p {
+                                let d = -(la * xb);
+                                mat.push((d.re, d.im));
+                            }
+                        }
+                        ds_dy.push(mat);
+                    }
+                }
+                per_block.push(NPortSAdjoint {
+                    name: np.name.clone(),
+                    block_ports: m,
+                    ds_dy,
+                });
+            }
+            em_adjoints.push(per_block);
+        }
+
+        s_matrices.push(s_mat);
+    }
+
+    Ok(SpResult {
+        frequencies: freqs,
+        num_ports: n_ports,
+        z0_ohm,
+        s_matrices,
+        rollett_k,
+        b1f: b1f_vec,
+        mag_msg_db,
+        nf_db,
+        nf_min_db,
+        rn_ohm,
+        gamma_opt,
+        em_adjoints,
+    })
+}
+
 /// Collects frequency-independent thermal & shot current-noise PSDs `(node_p, node_n, A^2/Hz)`
 /// at the converged DC operating point `x_op`.
 fn collect_white_noise_sources(
@@ -992,5 +1448,186 @@ C1 out 0 1n
         assert!((noise.inoise_spectrum[0] - 4.071_372e-9).abs() < 1e-13);
         // Integrated output noise over [1k, 10M]: 2.018992e-6 V
         assert!((noise.onoise_total - 2.018_992e-6).abs() < 1e-10);
+    }
+
+    #[test]
+    fn sp_2port_resistive_network_matches_exact_s_and_noise_figure() {
+        // Series R = 50 Ohm between 50-Ohm ports at T = T0 = 290 K (16.85 C):
+        // S11 = S22 = 1/3, S21 = S12 = 2/3, NF = 10*log10(2) = 3.0103 dB.
+        let deck = r#"Series 50 Ohm SP + NF
+.temp 16.85
+V1 in 0 DC 0 AC 1 portnum 1 z0 50
+R1 in out 50
+V2 out 0 DC 0 portnum 2 z0 50
+.sp lin 3 1G 3G 1
+.end
+"#;
+        let mut sim = Simulator::from_spice(deck).expect("parse SP");
+        let sp = sim
+            .run_sp(rustspice_core::AcSweepType::Lin, 3, 1e9, 3e9, true, false)
+            .expect("run SP");
+        assert_eq!(sp.num_ports, 2);
+        assert_eq!(sp.frequencies.len(), 3);
+        let want_nf = 10.0 * 2.0_f64.log10();
+        for i in 0..3 {
+            let s = &sp.s_matrices[i];
+            assert!((s[0].0 - 1.0 / 3.0).abs() < 1e-12 && s[0].1.abs() < 1e-12);
+            assert!((s[2].0 - 2.0 / 3.0).abs() < 1e-12 && s[2].1.abs() < 1e-12);
+            assert!(
+                (sp.nf_db[i] - want_nf).abs() < 1e-6,
+                "NF={} vs {want_nf}",
+                sp.nf_db[i]
+            );
+            assert!((sp.rollett_k[i] - 1.0).abs() < 1e-12);
+        }
+    }
+
+    #[test]
+    fn sp_touchstone_nport_twiss_noise_and_circuit_adjoint_match_central_fd() {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static COUNTER: AtomicU64 = AtomicU64::new(0);
+        let id = COUNTER.fetch_add(1, Ordering::Relaxed);
+        let tmp_dir =
+            std::env::temp_dir().join(format!("rustspice_sp_adj_{}_{id}", std::process::id()));
+        std::fs::create_dir_all(&tmp_dir).expect("mkdir");
+        let s2p_path = tmp_dir.join("series_rl.s2p");
+
+        // Build an exact Touchstone .s2p for a lossy inductor (R=10 Ohm, L=1 nH) at 10 GHz
+        let write_s2p = |path: &std::path::Path, dy: [(f64, f64); 4]| {
+            // Exact Y(10 GHz) for R=10, L=1nH + perturbation dy, converted to Y-param Touchstone!
+            let f = 10.0e9_f64;
+            let w = 2.0 * std::f64::consts::PI * f;
+            let z_re = 10.0_f64;
+            let z_im = w * 1.0e-9;
+            let d = z_re * z_re + z_im * z_im;
+            let y_s = (z_re / d, -z_im / d);
+            let y = [
+                (y_s.0 + dy[0].0, y_s.1 + dy[0].1),
+                (-y_s.0 + dy[1].0, -y_s.1 + dy[1].1),
+                (-y_s.0 + dy[2].0, -y_s.1 + dy[2].1),
+                (y_s.0 + dy[3].0, y_s.1 + dy[3].1),
+            ];
+            // Touchstone 2-port order: Y11 Y21 Y12 Y22
+            let txt = format!(
+                "# GHZ Y RI R 50\n10.0 {} {} {} {} {} {} {} {}\n",
+                y[0].0, y[0].1, y[2].0, y[2].1, y[1].0, y[1].1, y[3].0, y[3].1
+            );
+            std::fs::write(path, txt).expect("write s2p");
+        };
+        write_s2p(&s2p_path, [(0.0, 0.0); 4]);
+
+        let make_deck = |path: &std::path::Path| {
+            format!(
+                r#"Active Stage + Touchstone N-Port Adjoint Test
+.temp 16.85
+P1 in 0 portnum=1 z0=50
+Yem in mid 0 file="{}"
+Rbias mid 0 200
+Cpar mid 0 0.2p
+Gamp out 0 mid 0 0.08
+Rout out 0 100
+P2 out 0 portnum=2 z0=50
+.sp lin 1 10G 10G 1
+.end
+"#,
+                path.display()
+            )
+        };
+
+        // 1. Compare Touchstone Y-block vs explicit R=10 + L=1nH on S-params AND Twiss NF!
+        let ref_deck = r#"Explicit RL Reference
+.temp 16.85
+P1 in 0 portnum=1 z0=50
+Rser in n1 10
+Lser n1 mid 1n
+Rbias mid 0 200
+Cpar mid 0 0.2p
+Gamp out 0 mid 0 0.08
+Rout out 0 100
+P2 out 0 portnum=2 z0=50
+.sp lin 1 10G 10G 1
+.end
+"#;
+        let mut sim_ref = Simulator::from_spice(ref_deck).expect("parse ref");
+        let sp_ref = sim_ref
+            .run_sp(rustspice_core::AcSweepType::Lin, 1, 10e9, 10e9, true, false)
+            .expect("run ref");
+
+        let mut sim_em = Simulator::from_spice(&make_deck(&s2p_path)).expect("parse em");
+        let sp_em = sim_em
+            .run_sp(rustspice_core::AcSweepType::Lin, 1, 10e9, 10e9, true, true)
+            .expect("run em");
+
+        for k in 0..4 {
+            assert!(
+                (sp_em.s_matrices[0][k].0 - sp_ref.s_matrices[0][k].0).abs() < 1e-11
+                    && (sp_em.s_matrices[0][k].1 - sp_ref.s_matrices[0][k].1).abs() < 1e-11,
+                "S[{k}] mismatch: em={:?} vs ref={:?}",
+                sp_em.s_matrices[0][k],
+                sp_ref.s_matrices[0][k]
+            );
+        }
+        assert!(
+            (sp_em.nf_db[0] - sp_ref.nf_db[0]).abs() < 1e-6,
+            "Twiss NF mismatch: em={} vs ref={}",
+            sp_em.nf_db[0],
+            sp_ref.nf_db[0]
+        );
+        assert!(
+            (sp_em.nf_min_db[0] - sp_ref.nf_min_db[0]).abs() < 1e-6,
+            "Twiss NFmin mismatch: em={} vs ref={}",
+            sp_em.nf_min_db[0],
+            sp_ref.nf_min_db[0]
+        );
+
+        // 2. Verify exact circuit adjoint `dS_{q,p} / dY_EM[a,b]` vs central FD to < 1e-7!
+        let adj = &sp_em.em_adjoints[0][0];
+        assert_eq!(adj.block_ports, 2);
+        let h = 1.0e-6_f64;
+        for ab in 0..4 {
+            let mut dy_p = [(0.0, 0.0); 4];
+            let mut dy_m = [(0.0, 0.0); 4];
+            dy_p[ab] = (h, 0.0);
+            dy_m[ab] = (-h, 0.0);
+            let p_plus = tmp_dir.join(format!("p_{ab}.s2p"));
+            let p_minus = tmp_dir.join(format!("m_{ab}.s2p"));
+            write_s2p(&p_plus, dy_p);
+            write_s2p(&p_minus, dy_m);
+            let mut sp_p = Simulator::from_spice(&make_deck(&p_plus)).expect("p");
+            let res_p = sp_p
+                .run_sp(
+                    rustspice_core::AcSweepType::Lin,
+                    1,
+                    10e9,
+                    10e9,
+                    false,
+                    false,
+                )
+                .expect("run p");
+            let mut sp_m = Simulator::from_spice(&make_deck(&p_minus)).expect("m");
+            let res_m = sp_m
+                .run_sp(
+                    rustspice_core::AcSweepType::Lin,
+                    1,
+                    10e9,
+                    10e9,
+                    false,
+                    false,
+                )
+                .expect("run m");
+            for qp in 0..4 {
+                let fd_re = (res_p.s_matrices[0][qp].0 - res_m.s_matrices[0][qp].0) / (2.0 * h);
+                let fd_im = (res_p.s_matrices[0][qp].1 - res_m.s_matrices[0][qp].1) / (2.0 * h);
+                let (ad_re, ad_im) = adj.ds_dy[qp][ab];
+                let err = (ad_re - fd_re).hypot(ad_im - fd_im);
+                let scale = fd_re.hypot(fd_im).max(1.0);
+                assert!(
+                    err / scale < 1e-7,
+                    "dS[{qp}]/dY[{ab}] mismatch: adj=({ad_re:e},{ad_im:e}) fd=({fd_re:e},{fd_im:e}) rel={:e}",
+                    err / scale
+                );
+            }
+        }
+        let _ = std::fs::remove_dir_all(&tmp_dir);
     }
 }

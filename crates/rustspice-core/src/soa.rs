@@ -213,6 +213,10 @@ pub struct DeviceSoaBuffer {
     pub vsrc_ac_mag: Vec<f64>,
     #[serde(default)]
     pub vsrc_ac_phase_deg: Vec<f64>,
+    #[serde(default)]
+    pub vsrc_portnum: Vec<Option<usize>>,
+    #[serde(default)]
+    pub vsrc_z0: Vec<f64>,
     pub vsrc_branch_buf_idx: Vec<u32>,
     pub vsrc_rhs_buf_idx: Vec<u32>,
 
@@ -1554,6 +1558,8 @@ pub fn compile_netlist(netlist: &Netlist) -> SimResult<CompiledTopology> {
         soa.vsrc_values.push(dc_val);
         soa.vsrc_ac_mag.push(vs.ac_mag);
         soa.vsrc_ac_phase_deg.push(vs.ac_phase_deg);
+        soa.vsrc_portnum.push(vs.portnum);
+        soa.vsrc_z0.push(vs.z0);
         soa.vsrc_branch_buf_idx.push(br_cond_idx);
         soa.vsrc_rhs_buf_idx.push(rhs_idx);
 
@@ -2512,6 +2518,65 @@ pub fn compile_netlist(netlist: &Netlist) -> SimResult<CompiledTopology> {
             }
         }
         ext.osdi.push(dev);
+    }
+
+    // 8b. Linear Touchstone `.sNp` multi-port networks (`Y<name> ... file="<path.sNp>"`).
+    for np in &netlist.touchstone_nports {
+        let net = std::sync::Arc::new(crate::touchstone::TouchstoneNetwork::load_file(
+            std::path::Path::new(&np.file_path),
+        )?);
+        let n = net.num_ports;
+        let ports: Vec<(usize, usize)> = if np.nodes.len() == 2 * n {
+            (0..n)
+                .map(|i| (np.nodes[2 * i], np.nodes[2 * i + 1]))
+                .collect()
+        } else if np.nodes.len() == n + 1 {
+            let ref_node = np.nodes[n];
+            (0..n).map(|i| (np.nodes[i], ref_node)).collect()
+        } else if np.nodes.len() == n {
+            (0..n).map(|i| (np.nodes[i], 0)).collect()
+        } else {
+            return Err(SimError::TopologyError(format!(
+                "Touchstone N-port `{}` has {} nodes for a {n}-port file `{}` (expected {n}, {}, or {})",
+                np.name,
+                np.nodes.len(),
+                np.file_path,
+                n + 1,
+                2 * n
+            )));
+        };
+        let dc_g = net.dc_conductance_matrix();
+        for p in 0..n {
+            let (rp, rn) = ports[p];
+            for q in 0..n {
+                let g = dc_g[p * n + q];
+                if g == 0.0 {
+                    continue;
+                }
+                let (cp, cn) = ports[q];
+                let buf_idx = soa.cond_buf.len() as u32;
+                soa.cond_buf.push(g);
+                if rp > 0 && cp > 0 {
+                    matrix_stamps.push((rp - 1, cp - 1, buf_idx, 1.0, true));
+                }
+                if rp > 0 && cn > 0 {
+                    matrix_stamps.push((rp - 1, cn - 1, buf_idx, -1.0, true));
+                }
+                if rn > 0 && cp > 0 {
+                    matrix_stamps.push((rn - 1, cp - 1, buf_idx, -1.0, true));
+                }
+                if rn > 0 && cn > 0 {
+                    matrix_stamps.push((rn - 1, cn - 1, buf_idx, 1.0, true));
+                }
+            }
+        }
+        ext.touchstone_nports
+            .push(crate::ext::TouchstoneNPortDevice {
+                name: np.name.clone(),
+                ports,
+                network: net,
+                dc_g,
+            });
     }
 
     // 9. `.ic` node clamps: a conductance to ground plus a Norton current, both zero until the transient start

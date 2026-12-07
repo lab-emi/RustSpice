@@ -120,6 +120,12 @@ enum Commands {
         /// Write a JSON timing/status summary (unavailable numbers are null)
         #[arg(long)]
         stats: Option<PathBuf>,
+        /// Write `.sp` S-parameter, stability, Noise Figure, and optional EM adjoint JSON output
+        #[arg(long)]
+        sp_json: Option<PathBuf>,
+        /// Include exact frequency-domain circuit adjoint `dS/dY_EM` in `--sp-json` output
+        #[arg(long)]
+        sp_adjoint: bool,
         /// `.tran`: also write every accepted internal step between two `k * tstep` rows (as ngspice does without
         /// `.options interp`), so that edges shorter than `tstep` are resolved
         #[arg(long)]
@@ -269,6 +275,8 @@ fn run_cli(cli: Cli) -> Result<std::process::ExitCode, Box<dyn std::error::Error
             osdi_time_invariant,
             raw,
             stats,
+            sp_json,
+            sp_adjoint,
             internal_points,
             strict,
             max_points,
@@ -310,6 +318,8 @@ fn run_cli(cli: Cli) -> Result<std::process::ExitCode, Box<dyn std::error::Error
                 osdi_time_invariant,
                 raw.as_deref(),
                 stats.as_deref(),
+                sp_json.as_deref(),
+                sp_adjoint,
                 internal_points,
                 strict,
                 emit_json,
@@ -885,6 +895,8 @@ fn run_deck(
     osdi_time_invariant: bool,
     raw: Option<&std::path::Path>,
     stats_path: Option<&std::path::Path>,
+    sp_json: Option<&std::path::Path>,
+    sp_adjoint: bool,
     internal_points: bool,
     strict: bool,
     emit_json: bool,
@@ -902,6 +914,8 @@ fn run_deck(
         osdi,
         osdi_time_invariant,
         raw,
+        sp_json,
+        sp_adjoint,
         &mut stats,
         internal_points,
         strict,
@@ -943,6 +957,8 @@ fn run_deck_inner(
     osdi: &[PathBuf],
     osdi_time_invariant: bool,
     raw: Option<&std::path::Path>,
+    sp_json: Option<&std::path::Path>,
+    sp_adjoint: bool,
     stats: &mut RunStats,
     internal_points: bool,
     strict: bool,
@@ -1274,6 +1290,46 @@ fn run_deck_inner(
                         &[vec![res.onoise_total, res.inoise_total]],
                     );
                 }
+            }
+            AnalysisCmd::Sp {
+                sweep,
+                points,
+                fstart,
+                fstop,
+                donoise,
+            } => {
+                let t_run = Instant::now();
+                let res = sim.run_sp(sweep, points, fstart, fstop, donoise, sp_adjoint)?;
+                let run_us = t_run.elapsed().as_secs_f64() * 1e6;
+                if !suppress_stdout {
+                    let nf_str = if let (Some(&nf0), Some(&nfm0)) =
+                        (res.nf_db.first(), res.nf_min_db.first())
+                    {
+                        format!(", NF[0]={nf0:.2} dB (NFmin={nfm0:.2} dB)")
+                    } else {
+                        String::new()
+                    };
+                    println!(
+                        "[SP] {}-port, {} frequency points ({:.3e}..{:.3e} Hz{nf_str}, {:.1} us)",
+                        res.num_ports,
+                        res.frequencies.len(),
+                        fstart,
+                        fstop,
+                        run_us
+                    );
+                }
+                if let Some(sp_path) = sp_json {
+                    fs::write(sp_path, serde_json::to_string_pretty(&res)?)?;
+                }
+                let n = res.frequencies.len() as u64;
+                stats.analyses.push(AnalysisStat {
+                    analysis: "sp",
+                    analysis_us: Some(run_us),
+                    points: Some(n),
+                });
+                total_us += run_us;
+                total_pts += n;
+                kinds.push("sp");
             }
         }
     }

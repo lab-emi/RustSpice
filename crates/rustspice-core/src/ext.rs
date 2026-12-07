@@ -603,6 +603,21 @@ pub struct ExtDevices {
     /// Live OpenVAF OSDI v0.3/v0.4 runtime device instances (non-serializable FFI handles).
     #[serde(skip)]
     pub osdi: Vec<OsdiRuntimeDevice>,
+    /// Linear frequency-dependent Touchstone `.sNp` multi-port blocks (`Y<name> ... file="..."`).
+    #[serde(skip)]
+    pub touchstone_nports: Vec<TouchstoneNPortDevice>,
+}
+
+/// Compiled linear Touchstone `.sNp` multi-port network device stamped via $Y_{\text{EM}}(\omega)$.
+#[derive(Clone, Debug)]
+pub struct TouchstoneNPortDevice {
+    pub name: String,
+    /// Ordered `(port_pos, port_neg)` 1-based MNA node IDs (`0` = ground).
+    pub ports: Vec<(usize, usize)>,
+    /// Parsed Touchstone network table returning exact complex $Y(\omega)$ (Siemens).
+    pub network: std::sync::Arc<crate::touchstone::TouchstoneNetwork>,
+    /// Real $N \times N$ DC conductance matrix stamped into the DC operating point Jacobian.
+    pub dc_g: Vec<f64>,
 }
 
 impl ExtDevices {
@@ -631,6 +646,7 @@ impl ExtDevices {
             || !self.tlines.is_empty()
             || !self.ltra.is_empty()
             || !self.osdi.is_empty()
+            || !self.touchstone_nports.is_empty()
     }
 
     /// Whether the circuit contains lossless (`T`) or lossy (`O`) transmission lines.
@@ -703,6 +719,10 @@ impl ExtDevices {
             let first = d.node_mna.first().copied().unwrap_or(0);
             d.node_mna.iter().skip(1).map(move |&n| (first, n))
         });
+        let snp = self
+            .touchstone_nports
+            .iter()
+            .flat_map(|np| np.ports.iter().copied());
         j.chain(b)
             .chain(q)
             .chain(f)
@@ -710,6 +730,7 @@ impl ExtDevices {
             .chain(tl)
             .chain(lt)
             .chain(osdi)
+            .chain(snp)
     }
 
     /// Whether any device here stores charge (a reactive state for the time step control).

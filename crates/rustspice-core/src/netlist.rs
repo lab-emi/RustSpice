@@ -729,6 +729,26 @@ pub struct VoltageSourceInstance {
     /// Small-signal AC phase in degrees (`AC <mag> [<phase>]`, default `0.0`).
     #[serde(default)]
     pub ac_phase_deg: f64,
+    /// Optional 1-based RF S-parameter port number (`portnum <k>` / `P<name>`).
+    #[serde(default)]
+    pub portnum: Option<usize>,
+    /// RF port reference impedance in Ohms (`z0 <val>`, default `50.0`).
+    #[serde(default = "default_rf_z0")]
+    pub z0: f64,
+}
+
+fn default_rf_z0() -> f64 {
+    50.0
+}
+
+/// Linear Touchstone `.sNp` multi-port network element (`Y<name> <nodes...> file="<path.sNp>"`).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct TouchstoneNPortInstance {
+    pub name: String,
+    /// Raw node IDs from the card (interpreted as `2*N` differential pairs, `N+1` common-ref, or `N` ground-ref).
+    pub nodes: Vec<usize>,
+    /// Resolved path to the `.sNp` Touchstone file.
+    pub file_path: String,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -1155,6 +1175,15 @@ pub enum AnalysisCmd {
         fstart: f64,
         fstop: f64,
     },
+    /// Small-Signal Multi-Port S-Parameter & RF Noise Figure Analysis
+    /// (`.sp <dec|oct|lin> <points> <fstart> <fstop> [<donoise>]`).
+    Sp {
+        sweep: AcSweepType,
+        points: usize,
+        fstart: f64,
+        fstop: f64,
+        donoise: bool,
+    },
 }
 
 /// SPICE `.model <name> <osdi_module>(...)` card backed by an OpenVAF OSDI shared library.
@@ -1247,6 +1276,8 @@ pub struct Netlist {
     pub poly_vccs: Vec<PolyVccsInstance>,
     #[serde(default)]
     pub mutuals: Vec<MutualInstance>,
+    #[serde(default)]
+    pub touchstone_nports: Vec<TouchstoneNPortInstance>,
     pub initial_conditions: FxHashMap<usize, f64>,
     /// `.nodeset` initial guesses of the operating point (node -> volts).
     #[serde(default)]
@@ -1434,6 +1465,11 @@ impl Netlist {
                         return fail(".noise", f, v);
                     }
                 }
+                AnalysisCmd::Sp { fstart, fstop, .. } => {
+                    if let Some((f, v)) = bad(&[("fstart", *fstart), ("fstop", *fstop)]) {
+                        return fail(".sp", f, v);
+                    }
+                }
             }
         }
         Ok(())
@@ -1500,6 +1536,8 @@ impl CircuitBuilder {
             waveform: SourceWaveform::Dc(v),
             ac_mag: 0.0,
             ac_phase_deg: 0.0,
+            portnum: None,
+            z0: 50.0,
         });
         self
     }
@@ -1694,6 +1732,8 @@ struct ParseState {
     /// Element references checked once every card is read: (line, element, referenced name, `V` or `L`).
     controls: Vec<(usize, String, String, u8)>,
     mos_geometry: MosGeometryOptions,
+    /// Directory of the input deck (used to resolve relative Touchstone `.sNp` file paths).
+    deck_dir: Option<std::path::PathBuf>,
 }
 
 #[derive(Clone, Copy)]
@@ -2319,6 +2359,7 @@ fn parse_source(
     // Second pass: parse all elements and analysis cards
     let mut state = ParseState {
         mos_geometry,
+        deck_dir: deck_dir.map(std::path::Path::to_path_buf),
         ..ParseState::default()
     };
     state.seen_names.reserve(expanded.lines.len());
@@ -2962,7 +3003,17 @@ fn model_position(toks: &[&str]) -> Option<usize> {
     let index = match lead {
         b'M' | b'S' | b'O' => 5,
         b'N' => assignment_start(toks).checked_sub(1)?,
-        b'J' | b'Z' | b'Q' | b'W' => 4,
+        b'Q' => {
+            let end = assignment_start(toks);
+            if end >= 7 && parse_spice_number(toks[6], &FxHashMap::default()).is_none() {
+                6
+            } else if end >= 6 && parse_spice_number(toks[5], &FxHashMap::default()).is_none() {
+                5
+            } else {
+                4
+            }
+        }
+        b'J' | b'Z' | b'W' => 4,
         b'D' | b'R' | b'C' => 3,
         _ => return None,
     };
@@ -3119,13 +3170,18 @@ fn rewrite_instance_line(
     let (nodes, refs): (&[usize], &[usize]) = match (lead, poly) {
         (_, Some((_, 4))) => (&[1, 2, 4, 5], &[]),
         (_, Some(_)) => (&[1, 2, 5, 6], &[]),
-        (b'R' | b'C' | b'L' | b'V' | b'I' | b'D' | b'B', _) => (&[1, 2], &[]),
+        (b'R' | b'C' | b'L' | b'V' | b'I' | b'D' | b'B' | b'P', _) => (&[1, 2], &[]),
         (b'J' | b'Z' | b'Q', _) => (&[1, 2, 3], &[]),
         (b'G' | b'E' | b'M' | b'S' | b'T' | b'O', _) => (&[1, 2, 3, 4], &[]),
         (b'F' | b'H' | b'W', _) => (&[1, 2], &[3]),
         (b'K', _) => (&[], &[1, 2]),
-        (b'N', _) => (&[], &[]),
+        (b'N' | b'Y', _) => (&[], &[]),
         _ => return line.to_string(),
+    };
+    let y_node_end = if lead == b'Y' {
+        assignment_start(toks)
+    } else {
+        0
     };
     let mut parts = Vec::with_capacity(toks.len());
     parts.push(if prefix.is_empty() {
@@ -3136,11 +3192,17 @@ fn rewrite_instance_line(
     for (idx, tok) in toks.iter().enumerate().skip(1) {
         if let Some((_, name)) = model.as_ref().filter(|(at, _)| *at == idx) {
             parts.push(name.clone());
-        } else if nodes.contains(&idx) || (lead == b'N' && idx < model_index) {
+        } else if nodes.contains(&idx)
+            || (matches!(lead, b'N' | b'Q') && idx < model_index)
+            || (lead == b'Y' && idx < y_node_end)
+        {
             parts.push(map_subckt_node(tok, prefix, port_map));
         } else if !prefix.is_empty() && refs.contains(&idx) {
             parts.push(format!("{tok}_{prefix}"));
-        } else if !frame.locals.is_empty() && matches!(lead, b'M' | b'N') && idx > model_index {
+        } else if !frame.locals.is_empty()
+            && matches!(lead, b'M' | b'N' | b'Q')
+            && idx > model_index
+        {
             // PDK wrappers use bare parameter names as well as bracketed expressions.
             if let Some((key, value)) = tok.split_once('=') {
                 if let Some(v) = scope.lookup(&value.to_ascii_lowercase()) {
@@ -3265,6 +3327,33 @@ fn parse_model_card(
             // by default (always in 4.5). The Verilog-A port defaults to 1.
             kv.entry("cvchargemod".to_string()).or_insert(0.0);
         }
+        netlist.osdi_models.insert(
+            mname,
+            OsdiModelCard {
+                name: toks[1].to_string(),
+                module_name: module.clone(),
+                params: kv,
+            },
+        );
+        return Ok(());
+    }
+
+    // OpenVAF VBIC 1.3 compact model (`level=9` NPN/PNP mapped to loaded `vbic13_5t`/`vbic13_4t`).
+    let vbic_module = if (mtype == "NPN" || mtype == "PNP")
+        && kv.get("level").is_some_and(|&lvl| (lvl - 9.0).abs() < 0.1)
+    {
+        osdi_modules
+            .get("vbic13_5t")
+            .or_else(|| osdi_modules.get("vbic13_4t"))
+            .or_else(|| osdi_modules.get("vbic13"))
+    } else {
+        None
+    };
+    if let Some(module) = vbic_module {
+        kv.insert("type".to_string(), if mtype == "PNP" { -1.0 } else { 1.0 });
+        kv.entry("tnom".to_string())
+            .or_insert(netlist.tnom.unwrap_or(crate::temperature::DEFAULT_TEMP_C));
+        kv.remove("level");
         netlist.osdi_models.insert(
             mname,
             OsdiModelCard {
@@ -3973,13 +4062,21 @@ fn source_tokens(spec: &str) -> Vec<String> {
 /// `[[DC] <value>] [AC <mag> [<phase>]] [DISTOF1/2 ...] [PULSE|SIN|EXP|PWL|SFFM (<args>) [r=<t>] [td=<t>]]`.
 /// Parentheses are optional and an unclosed list runs to the end of the card (both as in ngspice). Returns the
 /// waveform and the reader diagnostics (code, message).
+#[allow(clippy::type_complexity)]
 fn parse_source_spec(
     name: &str,
     spec: &str,
     params: &FxHashMap<String, f64>,
     line: usize,
     sink: &mut DiagSink,
-) -> (SourceWaveform, f64, f64, Vec<(&'static str, String)>) {
+) -> (
+    SourceWaveform,
+    f64,
+    f64,
+    Option<usize>,
+    f64,
+    Vec<(&'static str, String)>,
+) {
     let toks = source_tokens(spec);
     let mut issues: Vec<(&'static str, String)> = Vec::new();
     let num = |t: &str| parse_spice_number(t, params);
@@ -3992,6 +4089,8 @@ fn parse_source_spec(
     let mut leading: Option<f64> = None;
     let mut ac_mag: f64 = 0.0;
     let mut ac_phase_deg: f64 = 0.0;
+    let mut portnum: Option<usize> = None;
+    let mut z0: f64 = 50.0;
     let mut func: Option<(String, Vec<f64>)> = None;
     let mut repeat: Option<f64> = None;
     let mut delay: Option<f64> = None;
@@ -4041,6 +4140,46 @@ fn parse_source_spec(
                     REFUSE,
                     format!("{name}: `{tok}` is not a number and was ignored"),
                 )),
+            }
+            i += 1;
+            continue;
+        }
+        if lower == "portnum" {
+            if let Some(v) = toks.get(i + 1).and_then(|t| num(t)) {
+                if v >= 1.0 && v.is_finite() {
+                    portnum = Some(v.round() as usize);
+                }
+                i += 2;
+            } else {
+                i += 1;
+            }
+            continue;
+        }
+        if let Some(v) = lower.strip_prefix("portnum=") {
+            if let Some(x) = num(v) {
+                if x >= 1.0 && x.is_finite() {
+                    portnum = Some(x.round() as usize);
+                }
+            }
+            i += 1;
+            continue;
+        }
+        if lower == "z0" {
+            if let Some(v) = toks.get(i + 1).and_then(|t| num(t)) {
+                if v > 0.0 && v.is_finite() {
+                    z0 = v;
+                }
+                i += 2;
+            } else {
+                i += 1;
+            }
+            continue;
+        }
+        if let Some(v) = lower.strip_prefix("z0=") {
+            if let Some(x) = num(v) {
+                if x > 0.0 && x.is_finite() {
+                    z0 = x;
+                }
             }
             i += 1;
             continue;
@@ -4156,6 +4295,8 @@ fn parse_source_spec(
             SourceWaveform::Dc(dc.unwrap_or(0.0)),
             ac_mag,
             ac_phase_deg,
+            portnum,
+            z0,
             issues,
         );
     };
@@ -4297,7 +4438,7 @@ fn parse_source_spec(
         | SourceWaveform::Sffm { dc_val, .. } => *dc_val = dc_value,
         SourceWaveform::Dc(_) => {}
     }
-    (w, ac_mag, ac_phase_deg, issues)
+    (w, ac_mag, ac_phase_deg, portnum, z0, issues)
 }
 
 /// Splits the fields of a `.ic` card into `(node, value)` pairs of `v(node)=value` assignments, accepting blanks
@@ -4489,6 +4630,65 @@ fn parse_statement(
                     fstop,
                 });
             }
+            "sp" => {
+                // `.sp <dec|oct|lin> <npts> <fstart> <fstop> [<donoise>]`
+                if toks.len() < 5 {
+                    return Err(SimError::ParseError {
+                        line: line_no,
+                        message:
+                            ".sp requires `<dec|oct|lin> <points> <fstart> <fstop> [<donoise>]`"
+                                .to_string(),
+                    });
+                }
+                let sweep = match toks[1].to_ascii_lowercase().as_str() {
+                    "dec" => AcSweepType::Dec,
+                    "oct" => AcSweepType::Oct,
+                    "lin" => AcSweepType::Lin,
+                    other => {
+                        return Err(SimError::ParseError {
+                            line: line_no,
+                            message: format!(
+                                ".sp: unknown sweep type `{other}` (expected dec, oct, or lin)"
+                            ),
+                        });
+                    }
+                };
+                let pts_f = parse_spice_number(toks[2], &netlist.params).ok_or_else(|| {
+                    SimError::ParseError {
+                        line: line_no,
+                        message: format!(".sp: invalid point count `{}`", toks[2]),
+                    }
+                })?;
+                let fstart = parse_spice_number(toks[3], &netlist.params).ok_or_else(|| {
+                    SimError::ParseError {
+                        line: line_no,
+                        message: format!(".sp: invalid fstart `{}`", toks[3]),
+                    }
+                })?;
+                let fstop = parse_spice_number(toks[4], &netlist.params).ok_or_else(|| {
+                    SimError::ParseError {
+                        line: line_no,
+                        message: format!(".sp: invalid fstop `{}`", toks[4]),
+                    }
+                })?;
+                if pts_f < 1.0 || !pts_f.is_finite() {
+                    return Err(SimError::ParseError {
+                        line: line_no,
+                        message: format!(".sp: point count `{pts_f}` must be >= 1"),
+                    });
+                }
+                let donoise = toks
+                    .get(5)
+                    .and_then(|t| parse_spice_number(t, &netlist.params))
+                    .is_some_and(|v| v != 0.0);
+                netlist.analyses.push(AnalysisCmd::Sp {
+                    sweep,
+                    points: pts_f.round() as usize,
+                    fstart,
+                    fstop,
+                    donoise,
+                });
+            }
             "noise" => {
                 // `.noise v(<out>[,<ref>]) <input_src> <dec|oct|lin> <points> <fstart> <fstop> [<pts_per_summary>]`
                 if toks.len() < 7 {
@@ -4678,10 +4878,23 @@ fn parse_statement(
             }
             let n_pos = netlist.intern_node(toks[1]);
             let n_neg = netlist.intern_node(toks[2]);
-            let val_str = toks[3]
+            let (val_str, tail_start) = if toks[3].eq_ignore_ascii_case("r")
+                && toks.get(4) == Some(&"=")
+                && toks.len() >= 6
+            {
+                (toks[5], 6usize)
+            } else if let Some(rest) = toks[3]
                 .strip_prefix("r=")
                 .or_else(|| toks[3].strip_prefix("R="))
-                .unwrap_or(toks[3]);
+            {
+                if rest.is_empty() && toks.len() >= 5 {
+                    (toks[4], 5usize)
+                } else {
+                    (rest, 4usize)
+                }
+            } else {
+                (toks[3], 4usize)
+            };
             let model = netlist
                 .resistor_models
                 .get(&toks[3].to_ascii_lowercase())
@@ -4693,7 +4906,7 @@ fn parse_statement(
                 let r = parse_spice_number(val_str, &netlist.params).ok_or_else(|| {
                     SimError::ParseError {
                         line: line_no,
-                        message: format!("Invalid resistance value `{}`", toks[3]),
+                        message: format!("Invalid resistance value `{val_str}`"),
                     }
                 })?;
                 audit_number(val_str, &netlist.params, first, "value", line_no, sink);
@@ -4707,8 +4920,15 @@ fn parse_statement(
                     format!("{first}: resistance {val_str} is zero; RustSpice substitutes 1e-6 ohm (SPICE rejects R=0)"),
                 );
             }
-            audit_element_tail(Elem::R, first, &toks[4..], &netlist.params, line_no, sink);
-            let kv = extract_key_values(&toks[4..].join(" "), &netlist.params);
+            audit_element_tail(
+                Elem::R,
+                first,
+                &toks[tail_start..],
+                &netlist.params,
+                line_no,
+                sink,
+            );
+            let kv = extract_key_values(&toks[tail_start..].join(" "), &netlist.params);
             // m parallel copies
             let resistance = resistance / instance_multiplier(&kv, first, line_no, sink);
             PendingTc::record(state, LinearKind::R, netlist.resistors.len(), &kv, line_no);
@@ -4728,6 +4948,23 @@ fn parse_statement(
             }
             let n_pos = netlist.intern_node(toks[1]);
             let n_neg = netlist.intern_node(toks[2]);
+            let (val_str, tail_start) = if toks[3].eq_ignore_ascii_case("c")
+                && toks.get(4) == Some(&"=")
+                && toks.len() >= 6
+            {
+                (toks[5], 6usize)
+            } else if let Some(rest) = toks[3]
+                .strip_prefix("c=")
+                .or_else(|| toks[3].strip_prefix("C="))
+            {
+                if rest.is_empty() && toks.len() >= 5 {
+                    (toks[4], 5usize)
+                } else {
+                    (rest, 4usize)
+                }
+            } else {
+                (toks[3], 4usize)
+            };
             let model = netlist
                 .capacitor_models
                 .get(&toks[3].to_ascii_lowercase())
@@ -4736,17 +4973,24 @@ fn parse_statement(
                 let kv = extract_key_values(&toks[4..].join(" "), &netlist.params);
                 semiconductor_capacitance(first, &cm, &kv, line_no)?
             } else {
-                let c = parse_spice_number(toks[3], &netlist.params).ok_or_else(|| {
+                let c = parse_spice_number(val_str, &netlist.params).ok_or_else(|| {
                     SimError::ParseError {
                         line: line_no,
-                        message: format!("Invalid capacitance value `{}`", toks[3]),
+                        message: format!("Invalid capacitance value `{val_str}`"),
                     }
                 })?;
-                audit_number(toks[3], &netlist.params, first, "value", line_no, sink);
+                audit_number(val_str, &netlist.params, first, "value", line_no, sink);
                 c
             };
             audit_nodes(first, &toks[1..3], line_no, sink);
-            audit_element_tail(Elem::C, first, &toks[4..], &netlist.params, line_no, sink);
+            audit_element_tail(
+                Elem::C,
+                first,
+                &toks[tail_start..],
+                &netlist.params,
+                line_no,
+                sink,
+            );
             let kv = extract_key_values(line, &netlist.params);
             let capacitance = capacitance * instance_multiplier(&kv, first, line_no, sink);
             PendingTc::record(state, LinearKind::C, netlist.capacitors.len(), &kv, line_no);
@@ -4772,15 +5016,39 @@ fn parse_statement(
             }
             let n_pos = netlist.intern_node(toks[1]);
             let n_neg = netlist.intern_node(toks[2]);
-            let inductance = parse_spice_number(toks[3], &netlist.params).ok_or_else(|| {
+            let (val_str, tail_start) = if toks[3].eq_ignore_ascii_case("l")
+                && toks.get(4) == Some(&"=")
+                && toks.len() >= 6
+            {
+                (toks[5], 6usize)
+            } else if let Some(rest) = toks[3]
+                .strip_prefix("l=")
+                .or_else(|| toks[3].strip_prefix("L="))
+            {
+                if rest.is_empty() && toks.len() >= 5 {
+                    (toks[4], 5usize)
+                } else {
+                    (rest, 4usize)
+                }
+            } else {
+                (toks[3], 4usize)
+            };
+            let inductance = parse_spice_number(val_str, &netlist.params).ok_or_else(|| {
                 SimError::ParseError {
                     line: line_no,
-                    message: format!("Invalid inductance value `{}`", toks[3]),
+                    message: format!("Invalid inductance value `{val_str}`"),
                 }
             })?;
             audit_nodes(first, &toks[1..3], line_no, sink);
-            audit_number(toks[3], &netlist.params, first, "value", line_no, sink);
-            audit_element_tail(Elem::L, first, &toks[4..], &netlist.params, line_no, sink);
+            audit_number(val_str, &netlist.params, first, "value", line_no, sink);
+            audit_element_tail(
+                Elem::L,
+                first,
+                &toks[tail_start..],
+                &netlist.params,
+                line_no,
+                sink,
+            );
             let kv = extract_key_values(line, &netlist.params);
             // m parallel inductors
             let inductance = inductance / instance_multiplier(&kv, first, line_no, sink);
@@ -5034,7 +5302,7 @@ fn parse_statement(
             }
             let n_pos = netlist.intern_node(toks[1]);
             let n_neg = netlist.intern_node(toks[2]);
-            let (waveform, ac_mag, ac_phase_deg, issues) =
+            let (waveform, ac_mag, ac_phase_deg, portnum, z0, issues) =
                 parse_source_spec(first, &toks[3..].join(" "), &netlist.params, line_no, sink);
             audit_nodes(first, &toks[1..3], line_no, sink);
             for (c, msg) in issues {
@@ -5051,6 +5319,47 @@ fn parse_statement(
                 waveform,
                 ac_mag,
                 ac_phase_deg,
+                portnum,
+                z0,
+            });
+        }
+        b'P' => {
+            // Standalone RF Port card: `P<name> <n+> <n-> [portnum=<k>] [z0=<50>] [dc=<0>]`
+            if toks.len() < 3 {
+                return Err(SimError::ParseError {
+                    line: line_no,
+                    message: "RF Port requires `P<name> <n+> <n-> [portnum=<k>] [z0=<50>]`"
+                        .to_string(),
+                });
+            }
+            let n_pos = netlist.intern_node(toks[1]);
+            let n_neg = netlist.intern_node(toks[2]);
+            let (waveform, ac_mag, ac_phase_deg, parsed_portnum, z0, issues) =
+                parse_source_spec(first, &toks[3..].join(" "), &netlist.params, line_no, sink);
+            audit_nodes(first, &toks[1..3], line_no, sink);
+            for (c, msg) in issues {
+                if c == REFUSE {
+                    sink.fatal(line_no, msg);
+                } else {
+                    sink.warn(line_no, c, msg);
+                }
+            }
+            let default_pnum = netlist
+                .v_sources
+                .iter()
+                .filter_map(|v| v.portnum)
+                .max()
+                .unwrap_or(0)
+                + 1;
+            netlist.v_sources.push(VoltageSourceInstance {
+                name: first.to_string(),
+                n_pos,
+                n_neg,
+                waveform,
+                ac_mag,
+                ac_phase_deg,
+                portnum: Some(parsed_portnum.unwrap_or(default_pnum)),
+                z0,
             });
         }
         b'I' => {
@@ -5062,7 +5371,7 @@ fn parse_statement(
             }
             let n_pos = netlist.intern_node(toks[1]);
             let n_neg = netlist.intern_node(toks[2]);
-            let (waveform, ac_mag, ac_phase_deg, issues) =
+            let (waveform, ac_mag, ac_phase_deg, _, _, issues) =
                 parse_source_spec(first, &toks[3..].join(" "), &netlist.params, line_no, sink);
             audit_nodes(first, &toks[1..3], line_no, sink);
             for (c, msg) in issues {
@@ -5231,8 +5540,41 @@ fn parse_statement(
             if toks.len() < 5 {
                 return Err(SimError::ParseError {
                     line: line_no,
-                    message: "BJT requires `Q<name> <nc> <nb> <ne> [<ns>] <model>`".to_string(),
+                    message: "BJT requires `Q<name> <nc> <nb> <ne> [<ns> [<nt>]] <model>`"
+                        .to_string(),
                 });
+            }
+            // Check whether this Q instance references a loaded OpenVAF OSDI compact model
+            // (3-, 4-, or 5-terminal VBIC/MEXTRAM/HICUM, e.g. IHP `npn13G2` `vbic13_5t`).
+            let first_kv_pos = assignment_start(&toks);
+            let osdi_model_idx = (4..first_kv_pos).rev().find(|&idx| {
+                netlist
+                    .osdi_models
+                    .contains_key(&toks[idx].to_ascii_lowercase())
+            });
+            if let Some(model_idx) = osdi_model_idx {
+                audit_nodes(first, &toks[1..model_idx], line_no, sink);
+                let model = toks[model_idx].to_ascii_lowercase();
+                let nodes: Vec<usize> = toks[1..model_idx]
+                    .iter()
+                    .map(|n| netlist.intern_node(n))
+                    .collect();
+                let kv = extract_key_values(&toks[model_idx + 1..].join(" "), &netlist.params);
+                let mult = instance_multiplier(&kv, first, line_no, sink);
+                let mut params = kv.clone();
+                params.remove("m");
+                params.remove("temp");
+                params.remove("dtemp");
+                netlist.osdi_devices.push(OsdiDeviceInstance {
+                    name: first.to_string(),
+                    nodes,
+                    model,
+                    params,
+                    m: mult,
+                    temp: kv.get("temp").copied(),
+                    dtemp: kv.get("dtemp").copied(),
+                });
+                return Ok(());
             }
             let n_collector = netlist.intern_node(toks[1]);
             let n_base = netlist.intern_node(toks[2]);
@@ -5650,6 +5992,76 @@ fn parse_statement(
                 m: mult,
                 temp: kv.get("temp").copied(),
                 dtemp: kv.get("dtemp").copied(),
+            });
+        }
+        b'Y' => {
+            // Touchstone linear N-port block: `Y<name> <nodes...> file="<path.sNp>"`
+            let mut file_raw: Option<String> = None;
+            let mut node_toks: Vec<&str> = Vec::new();
+            let mut ti = 1;
+            while ti < toks.len() {
+                let t = toks[ti];
+                let tl = t.to_ascii_lowercase();
+                if let Some(rest) = tl.strip_prefix("file=") {
+                    let raw_val = &t[t.len() - rest.len()..];
+                    file_raw = Some(
+                        raw_val
+                            .trim()
+                            .trim_matches('"')
+                            .trim_matches('\'')
+                            .to_string(),
+                    );
+                    ti += 1;
+                    continue;
+                }
+                if tl == "file" {
+                    if let Some(next_tok) = toks.get(ti + 1) {
+                        file_raw = Some(
+                            next_tok
+                                .trim()
+                                .trim_matches('"')
+                                .trim_matches('\'')
+                                .to_string(),
+                        );
+                        ti += 2;
+                        continue;
+                    }
+                }
+                if t.contains('=') {
+                    ti += 1;
+                    continue;
+                }
+                node_toks.push(t);
+                ti += 1;
+            }
+            let Some(raw_path) = file_raw.filter(|s| !s.is_empty()) else {
+                return Err(SimError::ParseError {
+                    line: line_no,
+                    message: format!(
+                        "{first}: Touchstone N-port requires `Y<name> <nodes...> file=\"<path.sNp>\"`"
+                    ),
+                });
+            };
+            if node_toks.is_empty() {
+                return Err(SimError::ParseError {
+                    line: line_no,
+                    message: format!("{first}: Touchstone N-port requires at least one node"),
+                });
+            }
+            audit_nodes(first, &node_toks, line_no, sink);
+            let nodes: Vec<usize> = node_toks.iter().map(|n| netlist.intern_node(n)).collect();
+            let p = std::path::Path::new(&raw_path);
+            let resolved = if p.is_absolute() {
+                raw_path
+            } else if let Some(dir) = &state.deck_dir {
+                dir.join(p).to_string_lossy().into_owned()
+            } else {
+                raw_path
+            };
+            netlist.touchstone_nports.push(TouchstoneNPortInstance {
+                name: first.to_string(),
+                nodes,
+                file_path: resolved,
             });
         }
         _ => {

@@ -11,7 +11,9 @@ use rustspice_core::{
     ComputeBackend, DcSweep, Netlist, ResourceLimits, SimError, SimResult,
 };
 
-use crate::ac::{solve_ac_sweep, solve_noise_analysis, AcResult, NoiseResult};
+use crate::ac::{
+    solve_ac_sweep, solve_noise_analysis, solve_sp_analysis, AcResult, NoiseResult, SpResult,
+};
 use crate::adjoint::{AdjointGradientResult, AdjointSensitivityEngine, ParameterGradSpec};
 use crate::linear::AdaptiveSparseSolver;
 use crate::nonlinear::{DcOpResult, DcSweepResult, NonlinearSolver, NrOptions};
@@ -359,6 +361,38 @@ impl Simulator {
             points,
             fstart,
             fstop,
+            temp_k,
+        )
+    }
+
+    /// Runs a multi-port S-parameter, Rollett stability, RF Noise Figure, and optional
+    /// Touchstone EM-block adjoint analysis (`.sp`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn run_sp(
+        &mut self,
+        sweep: AcSweepType,
+        points: usize,
+        fstart: f64,
+        fstop: f64,
+        donoise: bool,
+        compute_em_adjoint: bool,
+    ) -> SimResult<SpResult> {
+        let temp_k = self
+            .netlist
+            .temp
+            .unwrap_or(rustspice_core::temperature::DEFAULT_TEMP_C)
+            + rustspice_core::temperature::KELVIN;
+        solve_sp_analysis(
+            &mut self.topology,
+            self.backend.as_ref(),
+            &mut self.linear_solver,
+            &mut self.nonlinear_solver,
+            sweep,
+            points,
+            fstart,
+            fstop,
+            donoise,
+            compute_em_adjoint,
             temp_k,
         )
     }

@@ -17,6 +17,7 @@ pub mod precision;
 pub mod soa;
 pub mod sparse;
 pub mod temperature;
+pub mod touchstone;
 
 pub use backend::ComputeBackend;
 pub use diag::{Diagnostic, Severity};
@@ -27,7 +28,7 @@ pub use netlist::{
     parse_netlist, parse_netlist_file, parse_netlist_file_with_osdi, parse_netlist_with_limits,
     parse_netlist_with_osdi, parse_spice_number, AcSweepType, AnalysisCmd, CircuitBuilder, DcSweep,
     DiodeModelParams, MosfetModelParams, MosfetType, Netlist, OsdiDeviceInstance, OsdiModelCard,
-    SourceWaveform,
+    SourceWaveform, TouchstoneNPortInstance,
 };
 pub use osdi::{
     OsdiDescriptor, OsdiLibrary, OsdiLoadedLibrary, OsdiModelInstance, OsdiRuntimeDevice,
@@ -40,3 +41,4 @@ pub use soa::{
     intrinsic_mosfet_kernel_wgsl_shader, AlignedVec, CompiledTopology, DeviceSoaBuffer,
 };
 pub use sparse::{CscGatherTable, CscMatrix, CsrMatrix, GatherTerm, JaggedTerms};
+pub use touchstone::TouchstoneNetwork;

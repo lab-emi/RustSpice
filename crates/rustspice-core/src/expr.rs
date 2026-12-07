@@ -37,7 +37,13 @@ impl<'a> Scope<'a> {
         if let Some(v) = self.locals.and_then(|l| l.get(name)) {
             return Some(*v);
         }
-        self.globals.get(name).copied()
+        if let Some(&v) = self.globals.get(name) {
+            return Some(v);
+        }
+        if name == "temper" {
+            return Some(crate::temperature::DEFAULT_TEMP_C);
+        }
+        None
     }
 }
 
@@ -356,8 +362,9 @@ impl Parser<'_, '_> {
         match name {
             "agauss" | "gauss" | "aunif" | "unif" => {
                 arity(if name.ends_with("gauss") { 3 } else { 2 })?;
-                if inactive_draw {
-                    // A typical-corner mismatch switch of zero removes the draw entirely.
+                let zero_spread = a[1] == 0.0 || (name.ends_with("gauss") && a[2] == 0.0);
+                if inactive_draw || zero_spread {
+                    // A typical-corner mismatch switch of zero (or zero variance/sigma) removes the draw entirely.
                     Ok(a[0])
                 } else {
                     Err(format!(
