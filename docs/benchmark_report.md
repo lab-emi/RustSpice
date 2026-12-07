@@ -1,8 +1,8 @@
 # Benchmarks & Accuracy Verification: RustSpice vs. ngspice-47
 
-Updated **2026-12-05**. This page publishes the full accuracy verification and performance benchmark campaign of **RustSpice 0.1.0** against **ngspice-47** (compiled with KLU; both **SPARSE 1.3** and **KLU** timed per metric) on an **Apple M6** host (`12` cores, `32 GiB` RAM, macOS `arm64`, `rustc 1.100.0`), alongside the retained Linux Xeon **Ibex RC interconnect** campaigns (2026-11-13 / 11-05 / 11-02), our [ETH Zurich Ozaki-II FP64 GPU Acceleration Study](ozaki_gpu_acceleration.md), and exact reproduction instructions.
+Updated **2026-12-07**. This page publishes the full accuracy verification and performance benchmark campaign of **RustSpice 0.1.0** against **ngspice-47** (compiled with KLU; both **SPARSE 1.3** and **KLU** timed per metric) on a single **Apple M6** host (`12` cores, `32 GiB` UMA, `macOS 27.2.1 arm64`, `rustc 1.100.0`), alongside our [ETH Zurich Ozaki-II FP64 GPU Acceleration Study](ozaki_gpu_acceleration.md), [3-PDK Foundry OSDI Qualification](foundry-qualification.md), and exact reproduction instructions.
 
-> **Fairness & comparability rule**: Absolute timings belong strictly to the host and load recorded for each session. Compare ratios *within* a single report, never across different hosts or sessions. Every remaining limitation and trade-off is reported alongside the wins.
+> **Fairness & GPU disclosure**: All numbers on this page are measured strictly on **Apple M6 (same host)**. All `ngspice-47` differential, OSDI, and transient benchmarks in Sections 1–3 execute **100% on CPU (`0% GPU`)**. Apple M6 Metal GPU acceleration applies exclusively to the dedicated DF64 batched DC Newton solver (`bench-batch`, `1.56M corners/s`, `2.64×` vs 12T) and ETH Ozaki-II FP64 DGEMM/ZGEMM (`bench-ozaki`, `672.0 GFLOP/s`, `1.81×` vs 12T) in Section 4. Every remaining limitation and trade-off is reported alongside the wins.
 
 ---
 
@@ -108,28 +108,19 @@ Across the 5-point `fam_sram6t_tran` ladder (`n = 8, 16, 24, 32, 48`, load `3.5 
 
 ---
 
-## 4. ETH Zurich Ozaki-II FP64 GPU Acceleration (Apple M6 Metal GPU)
+## 4. Apple M6 Metal GPU Acceleration (Ozaki-II FP64 & DF64 Batched DC)
 
-Implementing ETH Zurich's Ozaki Scheme II (`arXiv:2609.37693v1`) natively in `rustspice-backend-metal::{ozaki, metal_gpu}` (using bit-exact `MPSMatrixMultiplication` `FP16 -> FP32` + a GPU `U192 -> IEEE-754 f64` CRT compute shader over zero-copy UMA memory) achieves full **`4.88e-16`–`1.51e-15`** FP64 accuracy on the Apple M6 GPU (which has **zero native FP64 hardware**):
+All SPICE transient, DC, AC, noise, and 3-PDK OSDI suites in Sections 1–3 run **100% CPU (`0% GPU`)**. On Apple M6 (which has **zero native FP64 GPU hardware**), `rustspice-backend-metal` accelerates two specific dense/batched workloads over zero-copy UMA buffers:
 
-- **Real FP64 DGEMM (`bench-ozaki --reps 5`)**: crosses over single-threaded CPU `faer` FP64 at **$n \approx 600$**, reaching **`114.3` GFLOP/s (`1.85×` vs 1T)** at $n = 1024$, **`204.1` GFLOP/s (`3.31×`)** at $n = 2048$, and **`298.6` GFLOP/s (`4.89×` vs 1T / `0.81×` vs 12T)** at $n = 4096$ (`460.34 ms`, CRT overhead only `3.1%`).
-- **Complex 3M Gauss ZGEMM ($n = 1024$)**: **`56.54 ms` (`151.9` eff. FP64 GFLOP/s, `err = 1.14e-15`)**.
+- **Fused multi-modulus Barrett ETH Ozaki-II FP64 DGEMM (`bench-ozaki --device auto --reps 5`)**: **`672.0 GFLOP/s`** (`204.5 ms` at $n = 4096$, **`1.81×` vs 12T CPU `370.0 ms`** / **`10.67×` vs 1T CPU `2,183 ms`**, `rel_err = 1.51e-15`).
+- **Complex 3M Gauss ZGEMM ($n = 1024$)**: **`15.25 ms`** (`rel_err = 1.14e-15`).
+- **Metal DF64 Batched DC Newton (`bench-batch --device auto`)**: **`1.56M diode corners/s`** (`84.1 ms` for 131k corners vs `222 ms` 12T CPU / `420 ms` CPU API = **`2.64×` vs 12T / `4.99×` vs API**, `0` fallbacks, `8.9e-15–1.2e-12` err).
 - **SPICE $10^8$ intra-row skew (`n = 64`)**: exact power-of-two Ruiz equilibration ($D_r A D_c$) recovers **`6.07e-16`** precision with **zero extra GEMMs** (vs `7.59e-9` unscaled `INT8-16`).
-- **Honest SPICE architectural fit**: strong fit for dense 3D Schur-complement fronts ($n \ge 512$), multi-RHS `.ac`/RF Harmonic Balance, and BEM/PEEC extraction; small sparse SPICE matrices remain strictly faster on CPU (`CraneliftJit` + `CircuitKlu`). See [Ozaki-II FP64 GPU Acceleration Study](ozaki_gpu_acceleration.md).
+- **Honest SPICE architectural fit**: strong fit for dense 3D Schur-complement fronts ($n \ge 512$), multi-RHS `.ac`/RF Harmonic Balance, large corner sweeps, and BEM/PEEC extraction; small sparse SPICE matrices remain strictly faster on CPU (`CraneliftJit` + `CircuitKlu`). See [Ozaki-II FP64 GPU Acceleration Study](ozaki_gpu_acceleration.md) and [GPU Batch Report](gpu_batch_report.md).
 
 ---
 
-## 5. Retained Linux Xeon Ibex RC Interconnect Campaigns (2026-11-02 – 2026-11-13)
-
-RustEDA's published Ibex RTL-to-GDS host campaigns on IHP SG13G2 / EZ130 (4-vCPU Intel Xeon cloud host, Linux, `ngspice-45`) benchmarked RustSpice on extracted linear RC networks from the final routed Ibex SPEF (no transistor-level Ibex campaign has yet been run):
-
-- **2026-11-13 campaign** (10 decks: 8 single nets of `173–237` unknowns, 10-net `1,836`, 40-net `5,614`): **10/10 PASS**, **4.14–7.02× faster** end-to-end than the faster `ngspice-45` solver (SPARSE in every case), **4.85–9.50×** analysis-only, **1.4–2.1× less peak RSS** (`21.2` vs `30.5 MiB` on 40 nets); closer to the tight reference than default ngspice in **10/10** on the nominal grid (`6/10` at each tool's own output points); some medians flagged `noisy` ([details](development-status.md#ibex-host-campaign-2026-11-13), [RustEDA benchmarks](https://lab-emi.github.io/RustEDA/benchmarks/#rustspice-vs-ngspice-45-2026-11-13)).
-- **2026-11-05 campaign** (10 decks: `198–291`, `2,262`, `6,865` unknowns on Xeon 2.80 GHz): **10/10 PASS**, **4.32–5.96× faster** end-to-end, lower peak RSS in every case ([details](development-status.md#ibex-host-campaign-2026-11-05)).
-- **2026-11-02 campaign** (10 decks: `548–649`, `5,843`, `20,023` unknowns): **10/10 PASS**, **3.68–5.78× faster** end-to-end, higher peak RSS before streaming rawfile (`e8be1cf`) landed ([details](development-status.md#ibex-host-campaign-2026-11-02)).
-
----
-
-## 6. Method & Reproduction
+## 5. Method & Reproduction
 
 - **Simulators**: `ngspice-47` is invoked strictly as a black-box executable (`ngspice -b -r`) and timed with both direct solvers: **SPARSE 1.3** (default) and **KLU** (`.options klu`). Headline ratios always compare against the faster solver per metric.
 - **Tolerances & step policy**: ngspice runs at its defaults (`reltol=1e-3`, `vntol=1e-6 V`, `abstol=1e-12 A`). RustSpice uses fixed internal Newton (`reltol=1e-6`, `vntol=1e-10 V`, `abstol=1e-12 A`) and transient LTE (`reltol=1e-3`, `vntol=1e-6 V`, `abstol=1e-12 A`, `trtol=7`) tolerances with `BE -> BE -> BDF-2 -> Trapezoidal` breakpoint restarts and nominal `k × tstep` rawfile output (or internal steps via `--internal-points`).

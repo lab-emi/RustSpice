@@ -32,7 +32,7 @@ rustspice-backend-metal = { path = "crates/rustspice-backend-metal" }
 rustspice-backend-cuda-tile = { path = "crates/rustspice-backend-cuda-tile" }
 rustspice-backend-cuda-simt = { path = "crates/rustspice-backend-cuda-simt" }
 rustspice-backend-wasm = { path = "crates/rustspice-backend-wasm" }
-rusteda-compute = { git = "https://github.com/lab-emi/RustEDA-Common.git", rev = "7e6668c5328c332a1c5b2957c50d23065d934d53", features = ["metal"] }
+rusteda-compute = { git = "https://github.com/lab-emi/RustEDA-Common.git", rev = "ed184675a2e07c61957e2b392c5c937ff0581de7", features = ["metal"] }
 
 thiserror = "2.0"
 serde = { version = "1.0", features = ["derive"] }

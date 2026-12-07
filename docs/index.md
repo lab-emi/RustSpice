@@ -16,18 +16,17 @@ Clean-room, differentiable SPICE circuit simulation, **3-PDK OpenVAF OSDI foundr
 
 ## Highlights
 
-| Suite / Benchmark (2026-12-05 – 2026-12-06) | RustSpice | Reference (`ngspice-47` SPARSE / KLU) | Delta / Verdict |
-| --- | ---: | ---: | --- |
-| **3-PDK Foundry OpenVAF OSDI (`PSP103`/`BSIM4`/`BSIM3`)** | **22 / 22 PASS** (bit-exact) | `ngspice-47` KLU + OSDI | **`≤ 0.089%`** err, **1.71×–6.05× faster** (64b SRAM) |
-| **951-case differential accuracy suite (`--teeth`)** | **874 PASS, 0 FAIL** | Tight `ngspice-47` + `f64` oracles | **0 known gaps, 77 info, 0 blunt (`720/720` sharp)** |
-| **Fuzzing & hostile robustness** (`--seed 2`) | **400 fuzz + 200 mutants** | `ngspice-47` | **400/400 PASS, 200/200 clean (`0` panics)** |
-| **71-case performance suite** (Apple M6, 5 reps) | **69 / 69 timed faster e2e** | Faster of SPARSE 1.3 / KLU | **1.91×–11.5× e2e (`0` losses)**; `O(1)` 2.3 MiB streaming RSS |
-| **Large 2D nonlinear arrays (`CircuitKlu`)** (Apple M6, 5 reps) | **414 ms** (10k MOS) / **469 ms** (13.8k SRAM) | `ngspice-47` KLU (`610 ms` / `1.17 s`) | **1.47×–2.49× faster e2e**, lower peak RSS (`83.4` vs `96.3 MiB`) |
-| **6-family `bench-ngspice` (b1–b6)** (Apple M6, 7 reps) | **1.03×–4.69× e2e** | Faster of SPARSE 1.3 / KLU | **4.69×** vs `.sens` (**49.2×** vs FD loop); **1–8 orders tighter** |
-| **Batched DC corners (`bench-batch`)** (Apple M6 Metal DF64) | **1.56M diode corners/s** (`84.1 ms` / 131k) | `222 ms` (12T) / `420 ms` (API) | **2.64× vs 12T · 4.99× vs API**, `0` fallbacks |
-| **ETH Ozaki-II Metal GPU FP64 (`bench-ozaki`)** (Apple M6) | **672.0 GFLOP/s** (`204.5 ms`, $n = 4096$) | `370.0 ms` (12T) / `2,183 ms` (1T) | **1.81× vs 12T · 10.67× vs 1T** (`rel_err = 1.51e-15`) |
-| **Extracted Ibex RC decks** (2026-11-13 Xeon, 10 decks) | **4.14×–7.02× e2e** | Faster `ngspice-45` solver | **10/10 PASS**, **1.4–2.1× less peak RSS** |
-| **Adjoint gradients** (`∂V/∂θ`) | **1× `LᵀUᵀ` solve** | Dense `f64` / 50-digit mpmath | **`9.33e-15`** scale-norm (`1.2e-10`–`4.3e-10` vs mpmath) |
+| Suite / Benchmark (Apple M6, 12 Cores, Same-Host) | Compute / GPU | RustSpice | Reference (`ngspice-47` SPARSE / KLU) | Delta / Verdict |
+| --- | --- | ---: | ---: | --- |
+| **3-PDK Foundry OpenVAF OSDI (`PSP103`/`BSIM4`/`BSIM3`)** | **CPU (0% GPU)** | **22 / 22 PASS** (bit-exact) | `ngspice-47` KLU + OSDI | **`≤ 0.089%`** err, **1.71×–6.05× faster** (64b SRAM) |
+| **951-case differential accuracy suite (`--teeth`)** | **CPU (0% GPU)** | **874 PASS, 0 FAIL** | Tight `ngspice-47` + `f64` oracles | **0 known gaps, 77 info, 0 blunt (`720/720` sharp)** |
+| **Fuzzing & hostile robustness** (`--seed 2`) | **CPU (0% GPU)** | **400 fuzz + 200 mutants** | `ngspice-47` | **400/400 PASS, 200/200 clean (`0` panics)** |
+| **71-case performance suite** (Apple M6, 5 reps) | **CPU (0% GPU)** | **69 / 69 timed faster e2e** | Faster of SPARSE 1.3 / KLU | **1.91×–11.5× e2e (`0` losses)**; `O(1)` 2.3 MiB streaming RSS |
+| **Large 2D nonlinear arrays (`CircuitKlu`)** (Apple M6, 5 reps) | **CPU (0% GPU)** | **414 ms** (10k MOS) / **469 ms** (13.8k SRAM) | `ngspice-47` KLU (`610 ms` / `1.17 s`) | **1.47×–2.49× faster e2e**, lower peak RSS (`83.4` vs `96.3 MiB`) |
+| **6-family `bench-ngspice` (b1–b6)** (Apple M6, 7 reps) | **CPU (0% GPU)** | **1.03×–4.69× e2e** | Faster of SPARSE 1.3 / KLU | **4.69×** vs `.sens` (**49.2×** vs FD loop); **1–8 orders tighter** |
+| **Batched DC corners (`bench-batch`)** (Apple M6 Metal DF64) | **Apple M6 Metal GPU** | **1.56M diode corners/s** (`84.1 ms` / 131k) | `222 ms` (12T) / `420 ms` (API) | **2.64× vs 12T · 4.99× vs API**, `0` fallbacks |
+| **ETH Ozaki-II Metal GPU FP64 (`bench-ozaki`)** (Apple M6) | **Apple M6 Metal GPU** | **672.0 GFLOP/s** (`204.5 ms`, $n = 4096$) | `370.0 ms` (12T) / `2,183 ms` (1T) | **1.81× vs 12T · 10.67× vs 1T** (`rel_err = 1.51e-15`) |
+| **Adjoint gradients** (`∂V/∂θ`) | **CPU (0% GPU)** | **1× `LᵀUᵀ` solve** | Dense `f64` / 50-digit mpmath | **`9.33e-15`** scale-norm (`1.2e-10`–`4.3e-10` vs mpmath) |
 
 ## Documentation
 
