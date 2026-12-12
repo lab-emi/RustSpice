@@ -208,6 +208,19 @@ impl AdjointSensitivityEngine {
             }
         }
 
+        // 6. OpenVAF OSDI compact-model device parameters (e.g. PSP103 `w`/`l`/`mult`, VBIC `m`)
+        for osdi_dev in &soa.ext.osdi {
+            if osdi_dev.name.eq_ignore_ascii_case(dev) {
+                let df_dtheta =
+                    osdi_dev.eval_dc_residual_param_derivative(x_star, &spec.param_name)?;
+                let mut total = 0.0_f64;
+                for (mna, df) in df_dtheta {
+                    total += Self::node_adj(lambda, mna) * df;
+                }
+                return Ok(total);
+            }
+        }
+
         Err(SimError::TopologyError(format!(
             "Parameter `{}.{}` not found for adjoint differentiation",
             spec.device_name, spec.param_name

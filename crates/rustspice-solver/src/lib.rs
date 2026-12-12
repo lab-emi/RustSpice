@@ -26,6 +26,6 @@ pub use linear::{AdaptiveSparseSolver, LinearSolverKind};
 pub use nonlinear::{DcOpResult, DcSweepResult, NonlinearSolver, NrOptions};
 pub use simulator::Simulator;
 pub use transient::{
-    DiscardRows, IntegrationMethod, TranOptions, TranResult, TranSink, TranSpec, TranStats,
-    TransientSolver,
+    DiscardRows, IntegrationMethod, NodeHandle, ResistorHandle, TranOptions, TranResult, TranSink,
+    TranSpec, TranStats, TransientSession, TransientSolver, TrialStep, VsrcHandle,
 };

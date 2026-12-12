@@ -433,6 +433,12 @@ impl FactorCache {
         }
     }
 
+    /// Discards all cached LU factorizations (required when a dynamic bridge resistor changes).
+    fn clear(&mut self) {
+        self.entries.clear();
+        self.live = None;
+    }
+
     /// Makes the solver's freshly factored live factors (holding `known_bytes`, `None` for `faer` factors) the entry
     /// of scale `g`, evicting the least recently used entries beyond the bounds.
     fn insert_live(&mut self, g: f64, known_bytes: Option<usize>) {
@@ -706,6 +712,7 @@ impl TransientSolver {
             backend.stamp_jacobian(&topo.soa, &mut topo.jacobian, &mut self.rhs_scratch)?;
             linear_solver.refresh_for_transient(&topo.jacobian);
             linear_solver.invalidate_factorization();
+            topo.soa.ext.restore_committed_state();
         }
 
         let is_linear = topo.soa.is_linear() && topo.soa.ext.ltra.is_empty();
@@ -930,6 +937,7 @@ impl TransientSolver {
                         (h, lands) = plan_step(stop - t, h * 0.25, 1.0);
                         x.copy_from_slice(&x_acc);
                         NonlinearSolver::sync_device_voltages(topo, &x_acc);
+                        topo.soa.ext.restore_committed_state();
                         continue;
                     }
                 }
@@ -954,6 +962,7 @@ impl TransientSolver {
                     (h, lands) = plan_step(stop - t, h_try, 1.0);
                     x.copy_from_slice(&x_acc);
                     NonlinearSolver::sync_device_voltages(topo, &x_acc);
+                    topo.soa.ext.restore_committed_state();
                     continue;
                 }
                 break (r, order);
@@ -1501,6 +1510,1112 @@ impl TransientSolver {
         let (a0, vt) = (topo.soa.transient_g_scale, topo.soa.temp_vt);
         topo.soa.ext.commit_sampled_charges(x, a0, vt);
         topo.soa.ext.commit_tlines(t, x);
+    }
+}
+
+/// Handle to a 1-based MNA circuit node (`0` denotes ground).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct NodeHandle(pub usize);
+
+/// Handle to a compiled resistor in `DeviceSoaBuffer` for zero-overhead D2A bridge updates.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct ResistorHandle(pub usize);
+
+/// Handle to a compiled independent voltage source in `DeviceSoaBuffer`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct VsrcHandle(pub usize);
+
+/// Summary of a tentative transient step computed by [`TransientSession::propose_step`] or
+/// [`TransientSession::step_to_exact`]. Accepted state and [`TranSink`] remain untouched until
+/// [`TransientSession::accept_trial`] is called.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct TrialStep {
+    pub t_prev_s: f64,
+    pub t_next_s: f64,
+    pub h_s: f64,
+    pub lands_on_barrier: bool,
+    pub lte_ratio: f64,
+    pub nr_iterations: usize,
+}
+
+struct PendingTrial {
+    t_new: f64,
+    h: f64,
+    lands: bool,
+    lands_on_barrier: bool,
+    stop_is_bp: bool,
+    lte_ratio: f64,
+    order: i32,
+}
+
+/// Persistent, lock-step transient integration session for mixed-signal co-simulation.
+///
+/// Unlike [`TransientSolver::solve_transient_spec_into`], `TransientSession` keeps the compiled
+/// topology, LU factor cache, reactive device history, and OSDI committed state alive across
+/// barrier-bounded steps with explicit trial/accept/reject semantics:
+///
+/// 1. [`Self::propose_step`] or [`Self::step_to_exact`] solves into a tentative trial vector
+///    without modifying accepted state, reactive histories, committed OSDI state, or [`TranSink`].
+/// 2. [`Self::sample_trial`] inspects trial node voltages (e.g., for A2D crossing detection).
+/// 3. [`Self::reject_trial`] cleanly rolls back OSDI limiter/instance state, hysteretic switches,
+///    and diode limiters to the last accepted step so crossing bisection re-integrates identically.
+/// 4. [`Self::accept_trial`] commits reactive histories, snapshots OSDI state, and emits any
+///    crossed output-grid rows to [`TranSink`] strictly after acceptance.
+pub struct TransientSession<'a> {
+    solver: &'a mut TransientSolver,
+    topo: &'a mut CompiledTopology,
+    backend: &'a dyn ComputeBackend,
+    linear_solver: &'a mut AdaptiveSparseSolver,
+    nonlinear_solver: &'a mut NonlinearSolver,
+    sink: Option<&'a mut dyn TranSink>,
+    saved_waveforms: Option<(Vec<SourceWaveform>, Vec<SourceWaveform>)>,
+    tstart: f64,
+    tstop: f64,
+    hmax: f64,
+    teps: f64,
+    hmin: f64,
+    point_cap: u64,
+    step_budget: u64,
+    dim: usize,
+    is_linear: bool,
+    has_reactive: bool,
+    quantized: bool,
+    land_rows: bool,
+    grid: OutputGrid,
+    n_rows: usize,
+    last_row_t: Option<f64>,
+    row_buf: Vec<f64>,
+    x_trial: Vec<f64>,
+    x_acc: Vec<f64>,
+    x_acc_prev: Vec<f64>,
+    x_acc_prev2: Vec<f64>,
+    t: f64,
+    t_hist: [f64; 3],
+    n_hist: usize,
+    stage: Stage,
+    h_next: f64,
+    fast_edge: bool,
+    jump_restart: bool,
+    last_bp: f64,
+    next_src_bp: Option<f64>,
+    factored_scale: Option<f64>,
+    factor_cache: FactorCache,
+    pending_trial: Option<PendingTrial>,
+    total_nr_iterations: usize,
+    lu_factorizations: usize,
+    accepted_steps: usize,
+    rejected_steps: usize,
+    finished: bool,
+}
+
+impl<'a> TransientSession<'a> {
+    /// Initializes a persistent transient session at `t = 0.0` (solving `.op` or `uic`),
+    /// snapshotting committed OSDI/switch states and preparing transient LU pivots.
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(
+        solver: &'a mut TransientSolver,
+        topo: &'a mut CompiledTopology,
+        backend: &'a dyn ComputeBackend,
+        linear_solver: &'a mut AdaptiveSparseSolver,
+        nonlinear_solver: &'a mut NonlinearSolver,
+        spec: &TranSpec,
+        initial_conditions: &rustc_hash::FxHashMap<usize, f64>,
+        mut sink: Option<&'a mut dyn TranSink>,
+    ) -> SimResult<Self> {
+        let TranSpec {
+            tstep,
+            tstop,
+            tstart,
+            tmax,
+            uic,
+        } = *spec;
+        if !(tstep.is_finite() && tstop.is_finite()) {
+            return Err(SimError::TransientFailure {
+                time: 0.0,
+                reason: format!(
+                    "tstep and tstop must be finite (tstep = {tstep}, tstop = {tstop})"
+                ),
+            });
+        }
+        if tstep <= 0.0 || tstop <= 0.0 {
+            return Err(SimError::TransientFailure {
+                time: 0.0,
+                reason: "tstep and tstop must be positive".to_string(),
+            });
+        }
+        let tstart = if tstart.is_finite() && tstart > 0.0 {
+            tstart
+        } else {
+            0.0
+        };
+        if tstart >= tstop {
+            return Err(SimError::TransientFailure {
+                time: 0.0,
+                reason: format!("tstart ({tstart:e}) must be smaller than tstop ({tstop:e})"),
+            });
+        }
+
+        let dim = topo.soa.mna_dim;
+        solver.rhs_scratch.resize(dim, 0.0);
+
+        let est_points = ((tstop - tstart) / tstep).ceil() + 2.0;
+        solver
+            .limits
+            .check_points("transient_points", est_points, dim)?;
+        let point_cap = solver.limits.point_cap(dim);
+        let step_budget = (64.0 * est_points).max(4_000_000.0) as u64;
+
+        let timed = topo
+            .soa
+            .vsrc_waveforms
+            .iter()
+            .chain(topo.soa.isrc_waveforms.iter())
+            .any(|w| !matches!(w, SourceWaveform::Dc(_)));
+        let saved_waveforms = timed.then(|| {
+            (
+                topo.soa.vsrc_waveforms.clone(),
+                topo.soa.isrc_waveforms.clone(),
+            )
+        });
+        if timed {
+            for w in topo
+                .soa
+                .vsrc_waveforms
+                .iter_mut()
+                .chain(topo.soa.isrc_waveforms.iter_mut())
+            {
+                w.resolve_defaults(tstep, tstop);
+            }
+        }
+
+        let mut hmax = tmax
+            .filter(|v| v.is_finite() && *v > 0.0)
+            .unwrap_or_else(|| tstep.min((tstop - tstart) / 50.0));
+        if let Some(min_td) = topo.soa.ext.min_tline_delay() {
+            hmax = hmax.min(0.5 * min_td);
+        }
+        let teps = 1e-9 * hmax;
+        // Allow sub-femtosecond bisection localization even when `hmax` is large.
+        let hmin = (1e-12 * hmax).min(1e-16);
+
+        topo.soa.update_sources_at_time(Some(0.0));
+        let start_res = if uic {
+            solver.uic_start(
+                topo,
+                backend,
+                linear_solver,
+                nonlinear_solver,
+                hmax,
+                initial_conditions,
+            )
+        } else {
+            solver.op_start(
+                topo,
+                backend,
+                linear_solver,
+                nonlinear_solver,
+                initial_conditions,
+            )
+        };
+        let (x, start_iters) = match start_res {
+            Ok(v) => v,
+            Err(e) => {
+                topo.soa.is_transient = false;
+                if let Some((v, i)) = saved_waveforms {
+                    topo.soa.vsrc_waveforms = v;
+                    topo.soa.isrc_waveforms = i;
+                }
+                return Err(e);
+            }
+        };
+
+        solver.cap_v_prev3.clear();
+        solver.cap_v_prev3.extend_from_slice(&topo.soa.cap_v_prev);
+        solver.ind_i_prev3.clear();
+        solver.ind_i_prev3.extend_from_slice(&topo.soa.ind_i_prev);
+
+        let mut grid = OutputGrid::new(tstep, tstop, tstart);
+        if let Some(s) = sink.as_deref_mut() {
+            s.begin(
+                (!solver.options.internal_points).then_some(grid.remaining()),
+                dim,
+            )?;
+        }
+        let mut n_rows = 0usize;
+        let mut last_row_t: Option<f64> = None;
+        if grid.peek() == Some(0.0) {
+            if let Some(s) = sink.as_deref_mut() {
+                s.row(0.0, &x)?;
+            }
+            n_rows += 1;
+            last_row_t = Some(0.0);
+            grid.advance();
+        }
+
+        topo.soa.is_transient = true;
+        linear_solver.invalidate_factorization();
+
+        let mut h_next = RESTART_FRACTION * hmax;
+        if !topo.soa.cap_names.is_empty()
+            || !topo.soa.ind_names.is_empty()
+            || topo.soa.ext.has_tlines()
+        {
+            TransientSolver::update_companion(topo, IntegrationMethod::Bdf1, h_next, 0.0);
+            backend.evaluate_devices(&mut topo.soa, &x)?;
+            backend.stamp_jacobian(&topo.soa, &mut topo.jacobian, &mut solver.rhs_scratch)?;
+            linear_solver.refresh_for_transient(&topo.jacobian);
+            linear_solver.invalidate_factorization();
+            topo.soa.ext.restore_committed_state();
+        }
+
+        let is_linear = topo.soa.is_linear() && topo.soa.ext.ltra.is_empty();
+        let has_reactive = !topo.soa.cap_names.is_empty()
+            || !topo.soa.ind_names.is_empty()
+            || topo.soa.ext.stores_charge()
+            || topo.soa.ext.has_tlines();
+        let quantized = is_linear && has_reactive;
+        let land_rows = !is_linear || !has_reactive;
+        let next_src_bp = TransientSolver::next_source_breakpoint(&topo.soa, 0.0, teps, tstop);
+        let start_jump = uic || TransientSolver::sources_jump_at(&topo.soa, 0.0, teps);
+        let (h1, fast_edge) = restart_step(
+            hmax,
+            start_jump,
+            f64::INFINITY,
+            next_src_bp.unwrap_or(f64::INFINITY),
+        );
+        h_next = h1;
+        if let Some(bp) = next_src_bp {
+            h_next = h_next.min(0.25 * bp).max(hmin);
+            if quantized {
+                h_next = quantize_step(h_next, hmax).max(hmin);
+            }
+        }
+
+        let x_acc = x.clone();
+        let x_acc_prev = x.clone();
+        let x_acc_prev2 = x.clone();
+
+        Ok(Self {
+            solver,
+            topo,
+            backend,
+            linear_solver,
+            nonlinear_solver,
+            sink,
+            saved_waveforms,
+            tstart,
+            tstop,
+            hmax,
+            teps,
+            hmin,
+            point_cap,
+            step_budget,
+            dim,
+            is_linear,
+            has_reactive,
+            quantized,
+            land_rows,
+            grid,
+            n_rows,
+            last_row_t,
+            row_buf: Vec::with_capacity(dim),
+            x_trial: x,
+            x_acc,
+            x_acc_prev,
+            x_acc_prev2,
+            t: 0.0,
+            t_hist: [0.0; 3],
+            n_hist: 1,
+            stage: Stage::Startup,
+            h_next,
+            fast_edge,
+            jump_restart: false,
+            last_bp: 0.0,
+            next_src_bp,
+            factored_scale: None,
+            factor_cache: FactorCache::default(),
+            pending_trial: None,
+            total_nr_iterations: start_iters,
+            lu_factorizations: 1,
+            accepted_steps: 0,
+            rejected_steps: 0,
+            finished: false,
+        })
+    }
+
+    /// Resolves a circuit node name (case-insensitive) to a [`NodeHandle`].
+    pub fn bind_node(&self, name: &str) -> Option<NodeHandle> {
+        self.topo.soa.find_node(name).map(NodeHandle)
+    }
+
+    /// Resolves a compiled resistor name (case-insensitive) to a [`ResistorHandle`].
+    pub fn bind_resistor(&self, name: &str) -> Option<ResistorHandle> {
+        self.topo.soa.find_resistor(name).map(ResistorHandle)
+    }
+
+    /// Resolves a compiled independent voltage source name (case-insensitive) to a [`VsrcHandle`].
+    pub fn bind_vsrc(&self, name: &str) -> Option<VsrcHandle> {
+        self.topo.soa.find_vsrc(name).map(VsrcHandle)
+    }
+
+    /// Returns circuit node names indexed by 1-based MNA node ID (`[0]` is ground).
+    pub fn node_names(&self) -> &[String] {
+        &self.topo.soa.node_names
+    }
+
+    /// Returns independent voltage source names aligned with [`Self::vsrc_branch_idx`].
+    pub fn vsrc_names(&self) -> &[String] {
+        &self.topo.soa.vsrc_names
+    }
+
+    /// Returns MNA branch-current unknown indices for each independent voltage source.
+    pub fn vsrc_branch_idx(&self) -> &[usize] {
+        &self.topo.soa.vsrc_branch_idx
+    }
+
+    /// Returns the MNA system dimension.
+    pub fn mna_dim(&self) -> usize {
+        self.dim
+    }
+
+    /// Returns the current accepted simulation time in seconds.
+    pub fn time_s(&self) -> f64 {
+        self.t
+    }
+
+    /// Returns the current accepted simulation time rounded to integer femtoseconds.
+    pub fn time_fs(&self) -> u64 {
+        (self.t * 1e15).round().max(0.0) as u64
+    }
+
+    /// Returns the configured transient stop time in seconds.
+    pub fn tstop_s(&self) -> f64 {
+        self.tstop
+    }
+
+    /// Returns the next proposed internal step size in seconds.
+    pub fn h_next_s(&self) -> f64 {
+        self.h_next
+    }
+
+    /// Returns the earliest internal source/transmission-line breakpoint strictly after [`Self::time_s`].
+    pub fn next_breakpoint_s(&self) -> Option<f64> {
+        self.next_src_bp
+    }
+
+    /// Returns `true` if a tentative trial step is pending acceptance or rejection.
+    pub fn has_pending_trial(&self) -> bool {
+        self.pending_trial.is_some()
+    }
+
+    /// Samples the last accepted voltage of `node`.
+    pub fn sample_accepted(&self, node: NodeHandle) -> f64 {
+        DeviceSoaBuffer::node_voltage(&self.x_acc, node.0)
+    }
+
+    /// Returns the full last accepted MNA solution vector.
+    pub fn accepted_solution(&self) -> &[f64] {
+        &self.x_acc
+    }
+
+    /// Samples the tentative trial voltage of `node`, or `None` if no trial step is pending.
+    pub fn sample_trial(&self, node: NodeHandle) -> Option<f64> {
+        self.pending_trial
+            .as_ref()
+            .map(|_| DeviceSoaBuffer::node_voltage(&self.x_trial, node.0))
+    }
+
+    /// Returns the full tentative trial MNA solution vector, or `None` if no trial step is pending.
+    pub fn trial_solution(&self) -> Option<&[f64]> {
+        self.pending_trial.as_ref().map(|_| self.x_trial.as_slice())
+    }
+
+    /// Returns current session counters.
+    pub fn stats(&self) -> TranStats {
+        TranStats {
+            rows: self.n_rows,
+            total_nr_iterations: self.total_nr_iterations,
+            lu_factorizations: self.lu_factorizations,
+            accepted_steps: self.accepted_steps,
+            rejected_steps: self.rejected_steps,
+        }
+    }
+
+    /// Updates a dynamic bridge resistor's conductance (`S`) at an accepted state and invalidates
+    /// cached LU factorizations whenever the conductance changes.
+    pub fn set_bridge_conductance(
+        &mut self,
+        handle: ResistorHandle,
+        g_siemens: f64,
+    ) -> SimResult<()> {
+        if self.pending_trial.is_some() {
+            return Err(SimError::TransientFailure {
+                time: self.t,
+                reason: "cannot mutate bridge conductance while a trial step is pending"
+                    .to_string(),
+            });
+        }
+        if self
+            .topo
+            .soa
+            .set_resistor_conductance(handle.0, g_siemens)?
+        {
+            self.factored_scale = None;
+            self.factor_cache.clear();
+            self.linear_solver.invalidate_factorization();
+        }
+        Ok(())
+    }
+
+    /// Updates an independent voltage source's instantaneous DC value (`V`) at an accepted state.
+    pub fn set_vsrc_value(&mut self, handle: VsrcHandle, voltage: f64) -> SimResult<()> {
+        if self.pending_trial.is_some() {
+            return Err(SimError::TransientFailure {
+                time: self.t,
+                reason: "cannot mutate voltage source while a trial step is pending".to_string(),
+            });
+        }
+        self.topo.soa.set_vsrc_instant_value(handle.0, voltage)
+    }
+
+    /// Notifies the integrator of an external boundary discontinuity (e.g., a D2A ramp corner or
+    /// value jump) at the current accepted time, restarting integration order cleanly to prevent
+    /// trapezoidal ringing.
+    pub fn notify_external_breakpoint(
+        &mut self,
+        jump: bool,
+        next_segment_s: Option<f64>,
+    ) -> SimResult<()> {
+        if self.pending_trial.is_some() {
+            return Err(SimError::TransientFailure {
+                time: self.t,
+                reason: "cannot signal external breakpoint while a trial step is pending"
+                    .to_string(),
+            });
+        }
+        self.jump_restart = jump;
+        let dt_since_bp = self.t - self.last_bp;
+        let prev_seg = if dt_since_bp > self.teps {
+            dt_since_bp
+        } else {
+            f64::INFINITY
+        };
+        let next_seg = next_segment_s
+            .filter(|v| v.is_finite() && *v > 0.0)
+            .unwrap_or(f64::INFINITY);
+        let (mut h1, fast) = restart_step(self.hmax, jump, prev_seg, next_seg);
+        self.fast_edge = fast;
+        self.last_bp = self.t;
+        if next_seg.is_finite() {
+            h1 = h1.min(0.25 * next_seg);
+        }
+        let h_floor = (1e-4 * self.hmax).min(0.25 * next_seg).max(1e-13);
+        h1 = h1.max(h_floor);
+        if self.quantized {
+            h1 = quantize_step(h1, self.hmax);
+        }
+        self.h_next = h1.max(self.hmin);
+        self.stage = Stage::Startup;
+        self.n_hist = 1;
+        Ok(())
+    }
+
+    /// Fast-path integration directly up to `barrier_s` when the caller has no active A2D/Bidir
+    /// threshold monitors requiring per-step trial inspection.
+    pub fn advance_to_barrier(&mut self, barrier_s: f64) -> SimResult<()> {
+        let target = barrier_s.min(self.tstop);
+        let sliver = (self.hmin * 100.0).max(5.0e-16);
+        while self.t < target - sliver {
+            let _ = self.propose_step(target)?;
+            self.accept_trial()?;
+        }
+        Ok(())
+    }
+
+    #[inline]
+    fn current_step_method(&self) -> IntegrationMethod {
+        match (self.stage, self.solver.options.method) {
+            (_, IntegrationMethod::Bdf1) | (Stage::Startup | Stage::Damping, _) => {
+                IntegrationMethod::Bdf1
+            }
+            (Stage::Second, _) => IntegrationMethod::Bdf2,
+            (Stage::Running, m) => m,
+        }
+    }
+
+    #[inline]
+    fn solve_trial_point(
+        &mut self,
+        step_method: IntegrationMethod,
+        h: f64,
+        h_prev: f64,
+        t_src: f64,
+    ) -> SimResult<usize> {
+        self.topo.soa.update_sources_at_time(Some(t_src));
+        let g_scale = TransientSolver::update_companion(self.topo, step_method, h, h_prev);
+
+        if self.is_linear
+            && self
+                .factored_scale
+                .is_some_and(|g| (g - g_scale).abs() <= 1e-9 * g_scale)
+            && self.linear_solver.has_valid_factorization()
+        {
+            self.solver
+                .solve_linear_cached(self.topo, self.linear_solver, &mut self.x_trial)?;
+            return Ok(1);
+        }
+        if self.is_linear && self.factor_cache.restore(self.linear_solver, g_scale) {
+            self.factored_scale = Some(g_scale);
+            self.solver
+                .solve_linear_cached(self.topo, self.linear_solver, &mut self.x_trial)?;
+            return Ok(1);
+        }
+
+        if self.is_linear {
+            self.factor_cache.stash_live(self.linear_solver);
+        }
+        if self.solver.options.use_predictor
+            && !self.is_linear
+            && self.stage == Stage::Running
+            && self.n_hist >= 2
+            && h_prev > 0.0
+        {
+            let tn = self.t + h;
+            let [t0, t1, t2] = self.t_hist;
+            if self.n_hist >= 3 {
+                let l0 = (tn - t1) * (tn - t2) / ((t0 - t1) * (t0 - t2));
+                let l1 = (tn - t0) * (tn - t2) / ((t1 - t0) * (t1 - t2));
+                let l2 = (tn - t0) * (tn - t1) / ((t2 - t0) * (t2 - t1));
+                for i in 0..self.dim {
+                    self.x_trial[i] =
+                        l0 * self.x_acc[i] + l1 * self.x_acc_prev[i] + l2 * self.x_acc_prev2[i];
+                }
+            } else {
+                let ratio = (h / h_prev).min(1.0);
+                for i in 0..self.dim {
+                    self.x_trial[i] = self.x_acc[i] + ratio * (self.x_acc[i] - self.x_acc_prev[i]);
+                }
+            }
+        } else {
+            self.x_trial.copy_from_slice(&self.x_acc);
+        }
+
+        NonlinearSolver::sync_device_voltages(self.topo, &self.x_acc);
+        let res = self
+            .nonlinear_solver
+            .solve_in_place(
+                self.topo,
+                self.backend,
+                self.linear_solver,
+                &mut self.x_trial,
+            )
+            .map(|(iters, _)| iters);
+        if self.is_linear {
+            self.factored_scale = res.is_ok().then_some(g_scale);
+            if res.is_ok() {
+                if let Some(bytes) = self.linear_solver.live_factor_bytes() {
+                    self.factor_cache.insert_live(g_scale, bytes);
+                }
+            }
+        }
+        if let Ok(iters) = res {
+            self.lu_factorizations += iters;
+        }
+        res
+    }
+
+    /// Proposes the next adaptive transient step bounded strictly by `barrier_s` (and internal
+    /// source breakpoints / `tstop`). Accepted state and [`TranSink`] remain untouched until
+    /// [`Self::accept_trial`] is called.
+    #[inline]
+    pub fn propose_step(&mut self, barrier_s: f64) -> SimResult<TrialStep> {
+        if self.pending_trial.is_some() {
+            return Err(SimError::TransientFailure {
+                time: self.t,
+                reason: "previous trial step must be accepted or rejected before propose_step"
+                    .to_string(),
+            });
+        }
+        if !barrier_s.is_finite() {
+            return Err(SimError::TransientFailure {
+                time: self.t,
+                reason: format!("barrier_s must be finite (got {barrier_s})"),
+            });
+        }
+        if (self.accepted_steps + self.rejected_steps) as u64 >= self.step_budget {
+            return Err(SimError::ResourceLimit {
+                resource: "transient_steps",
+                requested: format!(
+                    "more than {} internal steps (stopped at t = {:.6e} s)",
+                    self.step_budget, self.t
+                ),
+                limit: format!(
+                    "{} steps (64 per output row, at least 4e6)",
+                    self.step_budget
+                ),
+                hint: "the circuit needs far smaller steps than tstep; enlarge tstep or shorten the analysis"
+                    .to_string(),
+            });
+        }
+
+        let barrier = barrier_s.min(self.tstop);
+        if barrier <= self.t {
+            return Err(SimError::TransientFailure {
+                time: self.t,
+                reason: format!(
+                    "barrier_s ({barrier:.12e}) must exceed current session time ({:.12e})",
+                    self.t
+                ),
+            });
+        }
+
+        // Advance past any already-coincident internal breakpoint.
+        while let Some(bp) = self.next_src_bp {
+            if bp <= self.t + self.teps {
+                self.next_src_bp = TransientSolver::next_source_breakpoint(
+                    &self.topo.soa,
+                    self.t,
+                    self.teps,
+                    self.tstop,
+                );
+            } else {
+                break;
+            }
+        }
+
+        let (mut stop, mut stop_is_bp, mut stop_is_barrier) = match self.next_src_bp {
+            Some(bp) if bp < barrier - self.teps => (bp, true, false),
+            Some(bp) if (bp - barrier).abs() <= self.teps => (barrier, true, true),
+            _ => (barrier, false, true),
+        };
+
+        let step_method = self.current_step_method();
+        let h_prev = self.t_hist[0] - self.t_hist[1];
+        let mut h_prop = self.h_next.min(self.hmax).max(self.hmin);
+        if step_method == IntegrationMethod::Bdf2 && self.n_hist >= 2 && h_prev > 0.0 {
+            h_prop = h_prop.min(2.0 * h_prev);
+        }
+        if let Some(row) = self.grid.peek() {
+            if self.land_rows && row > self.t + self.teps && row < stop - self.teps {
+                stop = row;
+                stop_is_bp = false;
+                stop_is_barrier = false;
+            }
+        }
+
+        let (mut h, mut lands) = plan_step(stop - self.t, h_prop, 1.25);
+        let min_sliver = (self.hmin * 100.0).max(5.0e-16);
+        let mut newton_retries = 0usize;
+        let mut step_nr_iters = 0usize;
+
+        let (t_new, h_final, r, order) = loop {
+            let next_row = self
+                .grid
+                .peek()
+                .filter(|&row| row <= barrier && (barrier - row).abs() >= min_sliver);
+            let raw_t_new = step_end(self.t, h, lands, stop, next_row);
+            let (t_new, h_eff) = if raw_t_new >= barrier - min_sliver {
+                lands = true;
+                (barrier, barrier - self.t)
+            } else {
+                (raw_t_new, h)
+            };
+            let t_src = if lands && stop_is_bp {
+                t_new - self.teps
+            } else {
+                t_new
+            };
+
+            match self.solve_trial_point(step_method, h_eff, h_prev, t_src) {
+                Ok(iters) => {
+                    self.total_nr_iterations += iters;
+                    step_nr_iters += iters;
+                    if let Err(SimError::NonFiniteSolution { unknown }) =
+                        NonlinearSolver::ensure_finite(&self.x_trial)
+                    {
+                        self.topo.soa.ext.restore_committed_state();
+                        return Err(SimError::TransientFailure {
+                            time: t_new,
+                            reason: format!(
+                                "non-finite value (overflow or NaN) in MNA unknown {unknown}"
+                            ),
+                        });
+                    }
+                }
+                Err(e @ SimError::OsdiError(_)) => {
+                    self.topo.soa.ext.restore_committed_state();
+                    return Err(e);
+                }
+                Err(e) => {
+                    newton_retries += 1;
+                    self.rejected_steps += 1;
+                    self.x_trial.copy_from_slice(&self.x_acc);
+                    NonlinearSolver::sync_device_voltages(self.topo, &self.x_acc);
+                    self.topo.soa.ext.restore_committed_state();
+                    if newton_retries > MAX_NEWTON_RETRIES || h * 0.25 < self.hmin {
+                        return Err(SimError::TransientFailure {
+                            time: t_new,
+                            reason: format!("Step convergence failed after retries: {e}"),
+                        });
+                    }
+                    (h, lands) = plan_step(stop - self.t, h * 0.25, 1.0);
+                    continue;
+                }
+            }
+
+            self.topo
+                .soa
+                .ext
+                .refresh_osdi_charges(&self.x_trial, t_new)?;
+            let order = step_method.order();
+            let r = if !self.has_reactive || matches!(self.stage, Stage::Startup | Stage::Damping) {
+                0.0
+            } else {
+                self.solver.lte_ratio(
+                    self.topo,
+                    &self.x_trial,
+                    step_method,
+                    h_eff,
+                    t_new,
+                    &self.t_hist,
+                    self.n_hist,
+                )
+            };
+            if r > 1.0 && h_eff > self.hmin * 4.0 {
+                self.rejected_steps += 1;
+                let fit = r.powf(-1.0 / f64::from(order + 1));
+                let shrink = (SAFETY * fit).clamp(MIN_SHRINK, SAFETY);
+                let mut h_try = (h_eff * shrink).max(self.hmin);
+                if self.quantized {
+                    h_try = quantize_step(h_try, self.hmax).max(self.hmin);
+                }
+                (h, lands) = plan_step(stop - self.t, h_try, 1.0);
+                self.x_trial.copy_from_slice(&self.x_acc);
+                NonlinearSolver::sync_device_voltages(self.topo, &self.x_acc);
+                self.topo.soa.ext.restore_committed_state();
+                continue;
+            }
+            break (t_new, h_eff, r, order);
+        };
+
+        let lands_on_barrier = lands && stop_is_barrier && t_new < self.tstop - self.teps;
+        self.pending_trial = Some(PendingTrial {
+            t_new,
+            h: h_final,
+            lands,
+            lands_on_barrier,
+            stop_is_bp,
+            lte_ratio: r,
+            order,
+        });
+        Ok(TrialStep {
+            t_prev_s: self.t,
+            t_next_s: t_new,
+            h_s: h_final,
+            lands_on_barrier,
+            lte_ratio: r,
+            nr_iterations: step_nr_iters,
+        })
+    }
+
+    /// Evaluates a single tentative step directly from the current accepted state to the exact
+    /// timestamp `target_s` (e.g., during safeguarded secant/bisection crossing localization).
+    /// Accepted state and [`TranSink`] remain untouched until [`Self::accept_trial`] is called.
+    pub fn step_to_exact(&mut self, target_s: f64) -> SimResult<TrialStep> {
+        if self.pending_trial.is_some() {
+            return Err(SimError::TransientFailure {
+                time: self.t,
+                reason: "previous trial step must be accepted or rejected before step_to_exact"
+                    .to_string(),
+            });
+        }
+        if !target_s.is_finite() || target_s <= self.t {
+            return Err(SimError::TransientFailure {
+                time: self.t,
+                reason: format!(
+                    "target_s ({target_s:.12e}) must be finite and greater than current time ({:.12e})",
+                    self.t
+                ),
+            });
+        }
+        let h = target_s - self.t;
+        let step_method = self.current_step_method();
+        let h_prev = self.t_hist[0] - self.t_hist[1];
+        let stop_is_bp = self
+            .next_src_bp
+            .is_some_and(|bp| (bp - target_s).abs() <= self.teps);
+        let t_src = if stop_is_bp {
+            target_s - self.teps
+        } else {
+            target_s
+        };
+
+        let iters = match self.solve_trial_point(step_method, h, h_prev, t_src) {
+            Ok(iters) => {
+                self.total_nr_iterations += iters;
+                if let Err(SimError::NonFiniteSolution { unknown }) =
+                    NonlinearSolver::ensure_finite(&self.x_trial)
+                {
+                    self.x_trial.copy_from_slice(&self.x_acc);
+                    NonlinearSolver::sync_device_voltages(self.topo, &self.x_acc);
+                    self.topo.soa.ext.restore_committed_state();
+                    return Err(SimError::TransientFailure {
+                        time: target_s,
+                        reason: format!(
+                            "non-finite value (overflow or NaN) in MNA unknown {unknown}"
+                        ),
+                    });
+                }
+                iters
+            }
+            Err(e) => {
+                self.x_trial.copy_from_slice(&self.x_acc);
+                NonlinearSolver::sync_device_voltages(self.topo, &self.x_acc);
+                self.topo.soa.ext.restore_committed_state();
+                return Err(e);
+            }
+        };
+
+        self.topo
+            .soa
+            .ext
+            .refresh_osdi_charges(&self.x_trial, target_s)?;
+        let order = step_method.order();
+        let r = if !self.has_reactive || matches!(self.stage, Stage::Startup | Stage::Damping) {
+            0.0
+        } else {
+            self.solver.lte_ratio(
+                self.topo,
+                &self.x_trial,
+                step_method,
+                h,
+                target_s,
+                &self.t_hist,
+                self.n_hist,
+            )
+        };
+
+        self.pending_trial = Some(PendingTrial {
+            t_new: target_s,
+            h,
+            lands: true,
+            lands_on_barrier: target_s < self.tstop - self.teps,
+            stop_is_bp,
+            lte_ratio: r,
+            order,
+        });
+        Ok(TrialStep {
+            t_prev_s: self.t,
+            t_next_s: target_s,
+            h_s: h,
+            lands_on_barrier: true,
+            lte_ratio: r,
+            nr_iterations: iters,
+        })
+    }
+
+    /// Discards the pending tentative trial step and restores all OSDI states, hysteretic
+    /// switches, and junction step limiters to the last accepted snapshot.
+    pub fn reject_trial(&mut self) {
+        if self.pending_trial.take().is_some() {
+            self.rejected_steps += 1;
+            self.x_trial.copy_from_slice(&self.x_acc);
+            self.topo.soa.transient_time = self.t;
+            NonlinearSolver::sync_device_voltages(self.topo, &self.x_acc);
+            self.topo.soa.ext.restore_committed_state();
+        }
+    }
+
+    /// Accepts the pending trial step, emits any output rows passed in `(t_prev, t_next]` to
+    /// [`TranSink`], commits reactive histories, and snapshots committed OSDI state.
+    #[inline]
+    pub fn accept_trial(&mut self) -> SimResult<()> {
+        let Some(trial) = self.pending_trial.take() else {
+            return Err(SimError::TransientFailure {
+                time: self.t,
+                reason: "accept_trial called without a pending trial step".to_string(),
+            });
+        };
+
+        let t_new = trial.t_new;
+        while let Some(t_out) = self.grid.peek() {
+            if t_out > t_new + self.teps || self.n_rows as u64 >= self.point_cap {
+                break;
+            }
+            if (t_out - t_new).abs() <= self.teps
+                || (self.jump_restart && self.stage == Stage::Startup)
+            {
+                if let Some(s) = self.sink.as_deref_mut() {
+                    s.row(t_out, &self.x_trial)?;
+                }
+            } else {
+                let third = if self.n_hist >= 2 {
+                    (self.t_hist[1], self.x_acc_prev.as_slice())
+                } else {
+                    (f64::NAN, self.x_acc.as_slice())
+                };
+                interpolate_row_into(
+                    t_out,
+                    [(t_new, &self.x_trial), (self.t, &self.x_acc), third],
+                    &mut self.row_buf,
+                );
+                if let Some(s) = self.sink.as_deref_mut() {
+                    s.row(t_out, &self.row_buf)?;
+                }
+            }
+            self.n_rows += 1;
+            self.last_row_t = Some(t_out);
+            self.grid.advance();
+        }
+
+        if self.solver.options.internal_points
+            && t_new >= self.tstart
+            && self.last_row_t.is_none_or(|tl| t_new > tl + self.teps)
+            && self.grid.peek().is_some_and(|tr| t_new < tr - self.teps)
+            && ((self.n_rows + self.grid.remaining()) as u64) < self.point_cap
+        {
+            if let Some(s) = self.sink.as_deref_mut() {
+                s.row(t_new, &self.x_trial)?;
+            }
+            self.n_rows += 1;
+            self.last_row_t = Some(t_new);
+        }
+
+        self.solver
+            .cap_v_prev3
+            .copy_from_slice(&self.topo.soa.cap_v_prev2);
+        self.solver
+            .ind_i_prev3
+            .copy_from_slice(&self.topo.soa.ind_i_prev2);
+        TransientSolver::commit_reactive_history(self.topo, t_new, &self.x_trial);
+        self.x_acc_prev2.copy_from_slice(&self.x_acc_prev);
+        self.x_acc_prev.copy_from_slice(&self.x_acc);
+        self.x_acc.copy_from_slice(&self.x_trial);
+        self.t_hist = [t_new, self.t_hist[0], self.t_hist[1]];
+        self.n_hist = (self.n_hist + 1).min(4);
+        self.accepted_steps += 1;
+        self.t = t_new;
+
+        let r = trial.lte_ratio;
+        let order = trial.order;
+        let h = trial.h;
+        let fit = if r > (SAFETY / MAX_GROWTH).powi(order + 1) {
+            (SAFETY * r.powf(-1.0 / f64::from(order + 1))).clamp(MIN_SHRINK, MAX_GROWTH)
+        } else {
+            MAX_GROWTH
+        };
+        let grow = if self.quantized {
+            if fit >= 2.0 {
+                2.0
+            } else {
+                1.0
+            }
+        } else if (1.0..MIN_GROWTH).contains(&fit) {
+            1.0
+        } else {
+            fit
+        };
+        let next_from_step = match self.stage {
+            Stage::Startup if self.fast_edge => h * BDF2_STARTUP_RATIO,
+            Stage::Startup => h,
+            Stage::Damping => h * BDF2_STARTUP_RATIO,
+            Stage::Second if fit < 2.0 / BDF2_STARTUP_RATIO => {
+                if self.quantized {
+                    quantize_step(h * fit, self.hmax)
+                } else {
+                    h * fit
+                }
+            }
+            Stage::Second => h * (2.0 / BDF2_STARTUP_RATIO),
+            _ => h * grow,
+        };
+        // Landing on a non-breakpoint external barrier may artificially shorten `h`; do not
+        // collapse the adaptive step estimate when LTE was clean.
+        self.h_next = if trial.lands_on_barrier
+            && !trial.stop_is_bp
+            && self.stage == Stage::Running
+            && r <= 0.5
+        {
+            next_from_step.max(self.h_next)
+        } else {
+            next_from_step
+        };
+        self.stage = match self.stage {
+            Stage::Startup if self.fast_edge => Stage::Second,
+            Stage::Startup => Stage::Damping,
+            Stage::Damping => Stage::Second,
+            Stage::Second | Stage::Running => Stage::Running,
+        };
+
+        self.jump_restart = false;
+        if trial.lands && trial.stop_is_bp {
+            self.jump_restart = TransientSolver::sources_jump_at(&self.topo.soa, self.t, self.teps);
+            let gap = TransientSolver::next_source_breakpoint(
+                &self.topo.soa,
+                self.t,
+                self.teps,
+                self.tstop,
+            );
+            let (h1, fast) = restart_step(
+                self.hmax,
+                self.jump_restart,
+                self.t - self.last_bp,
+                gap.map_or(f64::INFINITY, |g| g - self.t),
+            );
+            self.fast_edge = fast;
+            self.last_bp = self.t;
+            let mut h1 = h1.min(self.h_next);
+            if let Some(g) = gap {
+                h1 = h1.min(0.25 * (g - self.t));
+            }
+            if self.quantized {
+                h1 = quantize_step(h1, self.hmax);
+            }
+            self.h_next = h1.max(self.hmin);
+            self.next_src_bp = gap;
+            self.stage = Stage::Startup;
+            self.n_hist = 1;
+        }
+        Ok(())
+    }
+
+    fn restore_sources_and_flags(&mut self) {
+        if !self.finished {
+            self.finished = true;
+            self.topo.soa.is_transient = false;
+            if let Some((v, i)) = self.saved_waveforms.take() {
+                self.topo.soa.vsrc_waveforms = v;
+                self.topo.soa.isrc_waveforms = i;
+            }
+        }
+    }
+
+    /// Finalizes the session, flushing any remaining output row coincident with the current time
+    /// and restoring transient flags and source waveforms on the compiled topology.
+    pub fn finish(mut self) -> SimResult<TranStats> {
+        if self.pending_trial.is_some() {
+            self.reject_trial();
+        }
+        while let Some(t_out) = self.grid.peek() {
+            if t_out > self.t + self.teps || self.n_rows as u64 >= self.point_cap {
+                break;
+            }
+            if let Some(s) = self.sink.as_deref_mut() {
+                s.row(t_out, &self.x_acc)?;
+            }
+            self.n_rows += 1;
+            self.last_row_t = Some(t_out);
+            self.grid.advance();
+        }
+        let stats = self.stats();
+        self.restore_sources_and_flags();
+        Ok(stats)
+    }
+}
+
+impl Drop for TransientSession<'_> {
+    fn drop(&mut self) {
+        self.restore_sources_and_flags();
     }
 }
 

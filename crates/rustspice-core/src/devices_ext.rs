@@ -498,12 +498,22 @@ pub struct SwitchDevice {
     pub g_on: f64,
     pub g_off: f64,
     pub closed: bool,
+    #[serde(default)]
+    pub committed_closed: bool,
     pub g_sw_idx: u32,
     pub g_ctrl_idx: u32,
     pub rhs_idx: u32,
 }
 
 impl SwitchDevice {
+    pub fn snapshot_committed_state(&mut self) {
+        self.committed_closed = self.closed;
+    }
+
+    pub fn restore_committed_state(&mut self) {
+        self.closed = self.committed_closed;
+    }
+
     pub fn evaluate(&mut self, voltages: &[f64], gmin: f64, cond: &mut [f64], rhs: &mut [f64]) {
         let ctrl = match self.control {
             SwitchControl::Voltage { nc_pos, nc_neg } => {

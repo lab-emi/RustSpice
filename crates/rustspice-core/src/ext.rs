@@ -774,6 +774,9 @@ impl ExtDevices {
         for lt in &mut self.ltra {
             lt.start(x);
         }
+        for sw in &mut self.switches {
+            sw.snapshot_committed_state();
+        }
         for d in &mut self.osdi {
             d.start_charges(x)?;
         }
@@ -884,8 +887,33 @@ impl ExtDevices {
             f.q_gs.commit(qgs, a0);
             f.q_gd.commit(qgd, a0);
         }
+        for sw in &mut self.switches {
+            sw.snapshot_committed_state();
+        }
         for d in &mut self.osdi {
             d.commit_sampled_charges(a0);
+        }
+    }
+
+    /// Snapshots rollback-sensitive device state (OSDI instances and hysteretic switches) at an
+    /// accepted transient time point.
+    pub fn snapshot_committed_state(&mut self) {
+        for sw in &mut self.switches {
+            sw.snapshot_committed_state();
+        }
+        for d in &mut self.osdi {
+            d.snapshot_committed_state();
+        }
+    }
+
+    /// Restores rollback-sensitive device state (OSDI instances and hysteretic switches) to the
+    /// last accepted transient snapshot after a rejected trial step.
+    pub fn restore_committed_state(&mut self) {
+        for sw in &mut self.switches {
+            sw.restore_committed_state();
+        }
+        for d in &mut self.osdi {
+            d.restore_committed_state();
         }
     }
 

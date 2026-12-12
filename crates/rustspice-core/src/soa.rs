@@ -392,6 +392,76 @@ impl DeviceSoaBuffer {
         )))
     }
 
+    /// Resolves a circuit node name (case-insensitive) to its 1-based MNA node ID (`0` for ground).
+    pub fn find_node(&self, name: &str) -> Option<usize> {
+        if name == "0" || name.eq_ignore_ascii_case("gnd") {
+            return Some(0);
+        }
+        self.node_names
+            .iter()
+            .enumerate()
+            .skip(1)
+            .find(|(_, n)| n.eq_ignore_ascii_case(name))
+            .map(|(id, _)| id)
+    }
+
+    /// Resolves a resistor instance name (case-insensitive) to its SoA index.
+    pub fn find_resistor(&self, name: &str) -> Option<usize> {
+        self.res_names
+            .iter()
+            .position(|n| n.eq_ignore_ascii_case(name))
+    }
+
+    /// Updates a resistor's conductance in-place (`S`), marking static linear matrix caches dirty
+    /// when the conductance changes. Returns `Ok(true)` if the conductance bit pattern changed.
+    pub fn set_resistor_conductance(&mut self, res_idx: usize, g: f64) -> SimResult<bool> {
+        if res_idx >= self.res_conductance.len() {
+            return Err(SimError::TopologyError(format!(
+                "Resistor index {res_idx} out of range (len {})",
+                self.res_conductance.len()
+            )));
+        }
+        if !g.is_finite() || g < 0.0 {
+            return Err(SimError::TopologyError(format!(
+                "Invalid resistor conductance {g} S (must be finite and non-negative)"
+            )));
+        }
+        if self.res_conductance[res_idx].to_bits() == g.to_bits() {
+            return Ok(false);
+        }
+        self.res_conductance[res_idx] = g;
+        self.res_resistance[res_idx] = if g > 0.0 { 1.0 / g } else { f64::INFINITY };
+        self.cond_buf[self.res_cond_buf_idx[res_idx] as usize] = g;
+        self.linear_dirty = true;
+        Ok(true)
+    }
+
+    /// Resolves an independent voltage source name (case-insensitive) to its SoA index.
+    pub fn find_vsrc(&self, name: &str) -> Option<usize> {
+        self.vsrc_names
+            .iter()
+            .position(|n| n.eq_ignore_ascii_case(name))
+    }
+
+    /// Sets an independent voltage source's instantaneous DC value in-place by SoA index.
+    pub fn set_vsrc_instant_value(&mut self, vsrc_idx: usize, val: f64) -> SimResult<()> {
+        if vsrc_idx >= self.vsrc_waveforms.len() {
+            return Err(SimError::TopologyError(format!(
+                "Voltage source index {vsrc_idx} out of range (len {})",
+                self.vsrc_waveforms.len()
+            )));
+        }
+        if !val.is_finite() {
+            return Err(SimError::TopologyError(format!(
+                "Invalid voltage source value {val} V (must be finite)"
+            )));
+        }
+        self.vsrc_waveforms[vsrc_idx] = SourceWaveform::Dc(val);
+        self.vsrc_values[vsrc_idx] = val;
+        self.rhs_buf[self.vsrc_rhs_buf_idx[vsrc_idx] as usize] = val;
+        Ok(())
+    }
+
     /// Updates a named device parameter (`R`, `W`, `L`, `VTO`, `KP`, `IS`, `N`, `V`, `I`)
     /// in-place without recompiling the topology.
     pub fn set_device_parameter(
@@ -2215,6 +2285,7 @@ pub fn compile_netlist(netlist: &Netlist) -> SimResult<CompiledTopology> {
             g_on: 1.0 / m.ron.max(1e-12),
             g_off: 1.0 / m.roff.max(1e-12),
             closed: s.init_on,
+            committed_closed: s.init_on,
             g_sw_idx,
             g_ctrl_idx,
             rhs_idx,
@@ -2254,6 +2325,7 @@ pub fn compile_netlist(netlist: &Netlist) -> SimResult<CompiledTopology> {
             g_on: 1.0 / m.ron.max(1e-12),
             g_off: 1.0 / m.roff.max(1e-12),
             closed: w.init_on,
+            committed_closed: w.init_on,
             g_sw_idx,
             g_ctrl_idx,
             rhs_idx,

@@ -25,10 +25,10 @@ pub use error::{SimError, SimResult};
 pub use ext::ExtDevices;
 pub use limits::ResourceLimits;
 pub use netlist::{
-    parse_netlist, parse_netlist_file, parse_netlist_file_with_osdi, parse_netlist_with_limits,
-    parse_netlist_with_osdi, parse_spice_number, AcSweepType, AnalysisCmd, CircuitBuilder, DcSweep,
-    DiodeModelParams, MosfetModelParams, MosfetType, Netlist, OsdiDeviceInstance, OsdiModelCard,
-    SourceWaveform, TouchstoneNPortInstance,
+    parse_netlist, parse_netlist_file, parse_netlist_file_with_osdi, parse_netlist_source_at,
+    parse_netlist_with_limits, parse_netlist_with_osdi, parse_spice_number, AcSweepType,
+    AnalysisCmd, CircuitBuilder, DcSweep, DiodeModelParams, MosfetModelParams, MosfetType, Netlist,
+    OsdiDeviceInstance, OsdiModelCard, SourceWaveform, TouchstoneNPortInstance,
 };
 pub use osdi::{
     OsdiDescriptor, OsdiLibrary, OsdiLoadedLibrary, OsdiModelInstance, OsdiRuntimeDevice,

@@ -1990,6 +1990,17 @@ pub fn parse_netlist_file_with_osdi(
     parse_source(&src, Some(path), limits, extra_osdi)
 }
 
+/// Parses in-memory SPICE text `src` while resolving `.include` / `.lib` / relative `.osdi`
+/// paths against `deck_path`'s directory.
+pub fn parse_netlist_source_at(
+    src: &str,
+    deck_path: &std::path::Path,
+    limits: &ResourceLimits,
+    extra_osdi: &[std::path::PathBuf],
+) -> SimResult<Netlist> {
+    parse_source(src, Some(deck_path), limits, extra_osdi)
+}
+
 fn parse_source(
     src: &str,
     deck: Option<&std::path::Path>,

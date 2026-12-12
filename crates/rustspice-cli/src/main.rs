@@ -157,6 +157,9 @@ enum Commands {
         /// Target node name whose voltage sensitivity dV(node)/d(theta) is computed
         #[arg(long)]
         target_node: String,
+        /// Pre-load one or more OpenVAF-compiled `.osdi` compact model shared libraries (repeatable)
+        #[arg(long = "osdi")]
+        osdi: Vec<PathBuf>,
     },
     /// Emit auto-differentiated CSE-optimized device kernel code for a target backend
     Codegen {
@@ -341,9 +344,11 @@ fn run_cli(cli: Cli) -> Result<std::process::ExitCode, Box<dyn std::error::Error
         Commands::Adjoint {
             netlist,
             target_node,
+            osdi,
         } => {
-            let src = fs::read_to_string(&netlist)?;
-            let mut sim = Simulator::from_spice(&src)?;
+            let limits = ResourceLimits::default();
+            let parsed = rustspice_core::parse_netlist_file_with_osdi(&netlist, &limits, &osdi)?;
+            let mut sim = Simulator::from_netlist(parsed, select_backend("cpu")?)?;
             report_diagnostics(&sim.netlist.diagnostics);
             let mut specs: Vec<ParameterGradSpec> = Vec::new();
             for rname in &sim.topology.soa.res_names {
@@ -355,6 +360,23 @@ fn run_cli(cli: Cli) -> Result<std::process::ExitCode, Box<dyn std::error::Error
             for mname in &sim.topology.soa.mos_names {
                 specs.push(ParameterGradSpec::new(mname.clone(), "w"));
                 specs.push(ParameterGradSpec::new(mname.clone(), "vto"));
+            }
+            for osdi_dev in &sim.topology.soa.ext.osdi {
+                for p in ["w", "l"] {
+                    if osdi_dev.has_real_param(p) {
+                        specs.push(ParameterGradSpec::new(osdi_dev.name.clone(), p));
+                    }
+                }
+                if osdi_dev.has_real_param("mult") {
+                    specs.push(ParameterGradSpec::new(osdi_dev.name.clone(), "mult"));
+                } else if osdi_dev.has_real_param("m") {
+                    specs.push(ParameterGradSpec::new(osdi_dev.name.clone(), "m"));
+                } else if osdi_dev.has_real_param("area") {
+                    specs.push(ParameterGradSpec::new(osdi_dev.name.clone(), "area"));
+                }
+            }
+            for iname in &sim.topology.soa.isrc_names {
+                specs.push(ParameterGradSpec::new(iname.clone(), "dc"));
             }
             let t0 = Instant::now();
             let (_op, adj) = sim.run_dc_adjoint(&target_node, &specs)?;

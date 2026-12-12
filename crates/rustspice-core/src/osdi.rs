@@ -30,6 +30,7 @@ const PARA_KIND_MASK: u32 = 3 << 30;
 const PARA_KIND_INST: u32 = 1 << 30;
 const PARA_KIND_OPVAR: u32 = 2 << 30;
 
+const ACCESS_FLAG_READ: u32 = 0;
 const ACCESS_FLAG_SET: u32 = 1;
 const ACCESS_FLAG_INSTANCE: u32 = 4;
 
@@ -890,6 +891,7 @@ pub struct OsdiRuntimeDevice {
     gmin: f64,
     nominal_gmin: f64,
     nominal_temp_c: f64,
+    temp_kelvin: f64,
     time_invariant: bool,
     linearization_group: Option<usize>,
     /// 8-byte-aligned backing storage for OSDI `model_data`.
@@ -926,6 +928,10 @@ pub struct OsdiRuntimeDevice {
     /// Optional OSDI state scratch vectors (when `num_states > 0`).
     prev_state: Vec<f64>,
     next_state: Vec<f64>,
+    /// Last accepted transient state snapshot for clean tentative-step rollback.
+    committed_prev_state: Vec<f64>,
+    /// Last accepted `inst_data` snapshot (rebound on restore) for rollback-safe OSDI evaluation.
+    committed_inst_data: Vec<u64>,
     /// Per-node charge integration histories (for transient reactive contributions).
     pub charges: Vec<ChargeState>,
     /// Last evaluated diagonal capacitance estimate per node (for LTE step control).
@@ -955,6 +961,7 @@ impl Clone for OsdiRuntimeDevice {
             gmin: self.gmin,
             nominal_gmin: self.nominal_gmin,
             nominal_temp_c: self.nominal_temp_c,
+            temp_kelvin: self.temp_kelvin,
             time_invariant: self.time_invariant,
             linearization_group: self.linearization_group,
             model_data: self.model_data.clone(),
@@ -975,6 +982,8 @@ impl Clone for OsdiRuntimeDevice {
             jac_c: self.jac_c.clone(),
             prev_state: self.prev_state.clone(),
             next_state: self.next_state.clone(),
+            committed_prev_state: self.committed_prev_state.clone(),
+            committed_inst_data: self.committed_inst_data.clone(),
             charges: self.charges.clone(),
             last_c_diag: self.last_c_diag.clone(),
             has_react: self.has_react,
@@ -1235,6 +1244,7 @@ impl OsdiRuntimeDevice {
             gmin: nominal_gmin,
             nominal_gmin,
             nominal_temp_c,
+            temp_kelvin,
             time_invariant: false,
             linearization_group: None,
             model_data,
@@ -1255,12 +1265,214 @@ impl OsdiRuntimeDevice {
             jac_c: vec![Cell::new(0.0); num_jac].into_boxed_slice(),
             prev_state: vec![0.0; num_states],
             next_state: vec![0.0; num_states],
+            committed_prev_state: vec![0.0; num_states],
+            committed_inst_data: vec![0u64; inst_words],
             charges: vec![ChargeState::default(); num_nodes],
             last_c_diag: vec![0.0; num_nodes],
             has_react: entry.has_react,
         };
+        dev.rebind_node_and_state_mapping();
         dev.rebind_jacobian_ptrs();
+        dev.snapshot_committed_state();
         Ok(dev)
+    }
+
+    /// Re-writes `node_mapping` and `state_idx` arrays inside `inst_data` (needed after
+    /// `setup_instance` re-initializes the instance memory).
+    fn rebind_node_and_state_mapping(&mut self) {
+        let desc_ptr = self.lib.entries[self.desc_idx].ptr;
+        // SAFETY: `desc_ptr` is valid for the lifetime of `self.lib`.
+        let desc = unsafe { &*desc_ptr };
+        let num_nodes = self.node_mna.len();
+        let nmap_off = desc.node_mapping_offset as usize;
+        if nmap_off + num_nodes * 4 <= desc.instance_size as usize {
+            let inst_bytes = self.inst_data.as_mut_ptr() as *mut u8;
+            for (ni, &mna) in self.node_mna.iter().enumerate() {
+                let val: u32 = if mna == 0 { 0 } else { (ni + 1) as u32 };
+                // SAFETY: bounds checked above; `write_unaligned` is safe for any byte offset.
+                unsafe {
+                    ptr::write_unaligned(inst_bytes.add(nmap_off + ni * 4) as *mut u32, val);
+                }
+            }
+        }
+        let num_states = desc.num_states as usize;
+        if num_states > 0 {
+            let soff = desc.state_idx_off as usize;
+            if soff + num_states * 4 <= desc.instance_size as usize {
+                let inst_bytes = self.inst_data.as_mut_ptr() as *mut u8;
+                for si in 0..num_states {
+                    // SAFETY: bounds checked above.
+                    unsafe {
+                        ptr::write_unaligned(inst_bytes.add(soff + si * 4) as *mut u32, si as u32);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Returns `true` if this OSDI device exposes a readable real (`f64`) parameter named `param`.
+    pub fn has_real_param(&self, param: &str) -> bool {
+        let entry = &self.lib.entries[self.desc_idx];
+        let Some(pinfo) = entry.param_lookup.get(&param.to_ascii_lowercase()) else {
+            return false;
+        };
+        if pinfo.ty != PARA_TY_REAL {
+            return false;
+        }
+        // SAFETY: `entry.ptr` is valid for the lifetime of `self.lib`; `inst_data` / `model_data`
+        // match `desc.instance_size` / `desc.model_size`.
+        unsafe {
+            let desc = &*entry.ptr;
+            let inst_ptr = self.inst_data.as_ptr() as *mut c_void;
+            let model_ptr = self.model_data.as_ptr() as *mut c_void;
+            let islot = (desc.access)(
+                inst_ptr,
+                model_ptr,
+                pinfo.id,
+                ACCESS_FLAG_READ | ACCESS_FLAG_INSTANCE,
+            );
+            if !islot.is_null() {
+                return true;
+            }
+            if !pinfo.is_instance {
+                let mslot = (desc.access)(ptr::null_mut(), model_ptr, pinfo.id, ACCESS_FLAG_READ);
+                return !mslot.is_null();
+            }
+        }
+        false
+    }
+
+    /// Evaluates the DC resistive residual derivative $\partial F_{\text{dev}}(x^*, \theta) / \partial \theta$
+    /// with respect to a real OSDI instance or model parameter at fixed node voltages `voltages`,
+    /// returning `(mna_node_1based, dF_dtheta)` pairs for all non-ground nodes.
+    pub fn eval_dc_residual_param_derivative(
+        &self,
+        voltages: &[f64],
+        param_name: &str,
+    ) -> SimResult<Vec<(usize, f64)>> {
+        let entry = &self.lib.entries[self.desc_idx];
+        let key = param_name.to_ascii_lowercase();
+        let pinfo = entry.param_lookup.get(&key).ok_or_else(|| {
+            SimError::TopologyError(format!(
+                "OSDI device `{}` (model `{}`) has no parameter `{param_name}`",
+                self.name, self.model_name
+            ))
+        })?;
+        if pinfo.ty != PARA_TY_REAL {
+            return Err(SimError::TopologyError(format!(
+                "OSDI parameter `{}.{param_name}` is not a real-valued parameter",
+                self.name
+            )));
+        }
+
+        // Read nominal parameter value and determine whether it lives on instance or model.
+        let (theta, is_inst_slot) = unsafe {
+            let desc = &*entry.ptr;
+            let inst_ptr = self.inst_data.as_ptr() as *mut c_void;
+            let model_ptr = self.model_data.as_ptr() as *mut c_void;
+            let islot = (desc.access)(
+                inst_ptr,
+                model_ptr,
+                pinfo.id,
+                ACCESS_FLAG_READ | ACCESS_FLAG_INSTANCE,
+            );
+            if !islot.is_null() {
+                (ptr::read_unaligned(islot as *const f64), true)
+            } else if !pinfo.is_instance {
+                let mslot = (desc.access)(ptr::null_mut(), model_ptr, pinfo.id, ACCESS_FLAG_READ);
+                if mslot.is_null() {
+                    return Err(SimError::TopologyError(format!(
+                        "OSDI parameter `{}.{param_name}` is not accessible",
+                        self.name
+                    )));
+                }
+                (ptr::read_unaligned(mslot as *const f64), false)
+            } else {
+                return Err(SimError::TopologyError(format!(
+                    "OSDI parameter `{}.{param_name}` is not accessible",
+                    self.name
+                )));
+            }
+        };
+        if !theta.is_finite() {
+            return Err(SimError::TopologyError(format!(
+                "OSDI parameter `{}.{param_name}` has non-finite value {theta}",
+                self.name
+            )));
+        }
+
+        let h = if theta.abs() > 0.0 {
+            (theta.abs() * 1e-5).max(1e-12)
+        } else {
+            1e-9
+        };
+
+        let eval_residual_at = |val: f64| -> SimResult<Vec<f64>> {
+            let mut trial = self.clone();
+            let desc = unsafe { &*trial.lib.entries[trial.desc_idx].ptr };
+            let sim_params =
+                OsdiSimParams::new(trial.nominal_gmin, trial.nominal_gmin, trial.nominal_temp_c);
+            let sim_paras = sim_params.as_abi();
+            let inst_ptr = trial.inst_data.as_mut_ptr() as *mut c_void;
+            let model_ptr = trial.model_data.as_mut_ptr() as *mut c_void;
+
+            // SAFETY: `trial` owns valid aligned `inst_data` and `model_data` buffers.
+            unsafe {
+                if is_inst_slot {
+                    let slot = (desc.access)(
+                        inst_ptr,
+                        model_ptr,
+                        pinfo.id,
+                        ACCESS_FLAG_SET | ACCESS_FLAG_INSTANCE,
+                    );
+                    write_osdi_param(slot, pinfo.ty, val);
+                } else {
+                    let mslot =
+                        (desc.access)(ptr::null_mut(), model_ptr, pinfo.id, ACCESS_FLAG_SET);
+                    write_osdi_param(mslot, pinfo.ty, val);
+                    let mut m_info = OsdiInitInfoC::default();
+                    (desc.setup_model)(ptr::null_mut(), model_ptr, &sim_paras, &mut m_info);
+                    m_info.check(&format!("setup_model `{}`", trial.model_name), &entry.meta)?;
+                }
+                let mut i_info = OsdiInitInfoC::default();
+                (desc.setup_instance)(
+                    ptr::null_mut(),
+                    inst_ptr,
+                    model_ptr,
+                    trial.temp_kelvin,
+                    entry.num_terminals as u32,
+                    &sim_paras,
+                    &mut i_info,
+                );
+                i_info.check(&format!("setup_instance `{}`", trial.name), &entry.meta)?;
+            }
+            trial.rebind_node_and_state_mapping();
+            trial.rebind_jacobian_ptrs();
+            trial.load_voltages(voltages);
+            trial.run_eval(0.0, CALC_RESIST_RESIDUAL | ANALYSIS_DC | ANALYSIS_STATIC)?;
+            trial.rhs_local.fill(0.0);
+            // SAFETY: `rhs_local` has length `num_nodes + 1` matching `node_mapping`.
+            unsafe {
+                (desc.load_residual_resist)(
+                    trial.inst_data.as_mut_ptr() as *mut c_void,
+                    trial.model_data.as_mut_ptr() as *mut c_void,
+                    trial.rhs_local.as_mut_ptr(),
+                );
+            }
+            Ok(trial.rhs_local)
+        };
+
+        let f_plus = eval_residual_at(theta + h)?;
+        let f_minus = eval_residual_at(theta - h)?;
+        let inv_2h = 0.5 / h;
+        let mut out = Vec::with_capacity(self.node_mna.len());
+        for (k, &mna) in self.node_mna.iter().enumerate() {
+            if mna > 0 {
+                let df = (f_plus[k + 1] - f_minus[k + 1]) * inv_2h;
+                out.push((mna, df));
+            }
+        }
+        Ok(out)
     }
 
     /// Re-writes resistive and reactive Jacobian target pointers in `inst_data` to point into
@@ -1560,16 +1772,34 @@ impl OsdiRuntimeDevice {
         Ok(())
     }
 
+    /// Snapshots the current OSDI limiter state and instance memory as the last accepted step.
+    pub fn snapshot_committed_state(&mut self) {
+        self.committed_prev_state.copy_from_slice(&self.prev_state);
+        self.committed_inst_data.copy_from_slice(&self.inst_data);
+    }
+
+    /// Restores OSDI limiter state and instance memory to the last accepted step snapshot,
+    /// discarding any state mutated during a rejected or rolled-back tentative step.
+    pub fn restore_committed_state(&mut self) {
+        self.prev_state.copy_from_slice(&self.committed_prev_state);
+        self.next_state.copy_from_slice(&self.committed_prev_state);
+        self.inst_data.copy_from_slice(&self.committed_inst_data);
+        self.rebind_node_and_state_mapping();
+        self.rebind_jacobian_ptrs();
+        self.charge_time = None;
+        self.reactive_linearization = false;
+    }
+
     /// Initializes per-node charge histories at the DC operating point `x`.
     pub fn start_charges(&mut self, x: &[f64]) -> SimResult<()> {
-        if !self.has_react {
-            return Ok(());
+        if self.has_react {
+            self.sample_charge(x, 0.0, ANALYSIS_TRAN | ANALYSIS_IC | ANALYSIS_STATIC)?;
+            self.q_sample.copy_from_slice(&self.q_local);
+            for (k, st) in self.charges.iter_mut().enumerate() {
+                st.start(self.q_local[k + 1]);
+            }
         }
-        self.sample_charge(x, 0.0, ANALYSIS_TRAN | ANALYSIS_IC | ANALYSIS_STATIC)?;
-        self.q_sample.copy_from_slice(&self.q_local);
-        for (k, st) in self.charges.iter_mut().enumerate() {
-            st.start(self.q_local[k + 1]);
-        }
+        self.snapshot_committed_state();
         Ok(())
     }
 
@@ -1615,16 +1845,16 @@ impl OsdiRuntimeDevice {
 
     /// Commits the charges sampled at the accepted point with leading coefficient `a0`.
     pub(crate) fn commit_sampled_charges(&mut self, a0: f64) {
-        if !self.has_react {
-            return;
+        if self.has_react {
+            for (k, st) in self.charges.iter_mut().enumerate() {
+                let q = self.q_sample[k + 1];
+                st.i_prev = a0 * (q - st.q_prev) + st.hist;
+                st.q_prev3 = st.q_prev2;
+                st.q_prev2 = st.q_prev;
+                st.q_prev = q;
+            }
         }
-        for (k, st) in self.charges.iter_mut().enumerate() {
-            let q = self.q_sample[k + 1];
-            st.i_prev = a0 * (q - st.q_prev) + st.hist;
-            st.q_prev3 = st.q_prev2;
-            st.q_prev2 = st.q_prev;
-            st.q_prev = q;
-        }
+        self.snapshot_committed_state();
     }
 
     /// Commits accepted reactive charges at solution `x` at time zero with coefficient `a0`.
