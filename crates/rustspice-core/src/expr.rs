@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! SPICE parameter expressions: `{...}` / `'...'` values, `.param` definitions (chained and forward references)
 //! and `.func` user functions.
 //!
@@ -221,6 +222,45 @@ impl Parser<'_, '_> {
         Ok(c)
     }
 
+    // A PDK can disable a voltage coefficient at a given corner. Fold only
+    // the exact product 0 * (v(p,n)), never a live circuit-dependent term.
+    fn consume_disabled_probe(&mut self) -> bool {
+        let start = self.pos;
+        let mut i = start;
+        while matches!(self.toks.get(i), Some(Tok::Op("("))) {
+            i += 1;
+        }
+        let depth = i - start;
+        if !matches!(self.toks.get(i), Some(Tok::Ident(name)) if name == "v")
+            || !matches!(self.toks.get(i + 1), Some(Tok::Op("(")))
+        {
+            return false;
+        }
+        i += 2;
+        let node = |k| matches!(self.toks.get(k), Some(Tok::Num(_) | Tok::Ident(_)));
+        if !node(i) {
+            return false;
+        }
+        i += 1;
+        if matches!(self.toks.get(i), Some(Tok::Op(","))) {
+            if !node(i + 1) {
+                return false;
+            }
+            i += 2;
+        }
+        for _ in 0..=depth {
+            if !matches!(self.toks.get(i), Some(Tok::Op(")"))) {
+                return false;
+            }
+            i += 1;
+        }
+        if matches!(self.toks.get(i), Some(Tok::Op("^" | "**"))) {
+            return false;
+        }
+        self.pos = i;
+        true
+    }
+
     /// Precedence climbing over the binary operator levels.
     fn binary(&mut self, level: usize, depth: usize) -> Result<f64, String> {
         const LEVELS: [&[&str]; 6] = [
@@ -240,6 +280,9 @@ impl Parser<'_, '_> {
         let mut lhs = self.binary(level + 1, depth + 1)?;
         while let Some(op) = self.peek_op().filter(|o| LEVELS[level].contains(o)) {
             self.pos += 1;
+            if op == "*" && lhs == 0.0 && self.consume_disabled_probe() {
+                continue;
+            }
             let previous = self.inactive_draw;
             if op == "*"
                 && lhs == 0.0

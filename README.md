@@ -1,3 +1,4 @@
+<!-- SPDX-License-Identifier: Apache-2.0 -->
 <p align="center">
   <img src="docs/assets/rustspice-wordmark.svg" alt="RustSpice — Differentiable SPICE & adjoints" width="360">
 </p>
@@ -8,6 +9,7 @@
   <a href="https://lab-emi.github.io/RustEDA/modules/rustspice/">Documentation</a> ·
   <a href="https://github.com/lab-emi/RustEDA">RustEDA Suite</a> ·
   <a href="docs/benchmark_report.md">Benchmarks vs ngspice-47</a> ·
+  <a href="docs/large-signal-rf.md">Harmonic balance, shooting and load pull</a> ·
   <a href="docs/foundry-qualification.md">3-PDK Foundry OSDI</a> ·
   <a href="docs/ozaki_gpu_acceleration.md">Ozaki-II Metal GPU</a> ·
   <a href="LICENSE">Apache-2.0</a>
@@ -62,10 +64,24 @@ target/release/rustspice bench-ozaki --device auto --reps 5
 
 See [Architecture](docs/architecture.md), [Benchmark Report](docs/benchmark_report.md), [GPU Batch Report](docs/gpu_batch_report.md), [Ozaki-II Metal GPU Study](docs/ozaki_gpu_acceleration.md), and [Development Status](docs/development-status.md).
 
+## RF ports and transient models
+
+Use `P1 in 0 portnum=1 z0=20+15j` or a voltage source with `portnum` to define an RF port. A reference can be real, `R±jX`, `R±Xj` or `(R,X)`, with a finite positive real part. The `.sp` solver uses Kurokawa power waves and the same transmission-line ABCD equations as `.ac`. The JSON `z0_ohm` array contains real parts. `z0_imag_ohm` appears when any port has a reactive reference.
+
+```sh
+rustspice run transformer.sp --sp-json waves.json --diff-pairs 1:2,3:4
+```
+
+Pair numbers are one-based positions in the port-number-sorted matrix. Each pair lists the positive terminal first. The terminals must have equal references and each terminal can belong to at most one pair. The optional `mixed_mode` block gives `sdd`, `scc`, `sdc` and `scd` for the normalized difference and sum waves. The first letter after `s` denotes output mode. Each frequency holds a row-major matrix in the requested pair order.
+
+A `Y` Touchstone element works in `.op`, `.dc`, `.ac`, `.noise`, `.sp` and `.hb`. For `.tran`, first generate a passive model with `rustems fit balun.s4p --out-spice balun.sp`. Include that file and instantiate its subcircuit with the port nodes followed by the reference node. The explicit `--allow-dc-only-snp` approximation discards frequency dependence and issues a warning on stderr and in `--stats`.
+
+A positive `m=` on an `X` card represents parallel subcircuits. An explicitly declared subcircuit parameter named `m` retains its existing meaning. Integer arrays through 64 cells have separate internal nodes and thermal states. Larger arrays and fractional multiplicities use a representative cell with scaled terminal currents and independent noise power. Passive `r=`, `c=` and `l=` expressions use the local `.param` or `.params` scope.
+
 ## Scope & Current Limits
 
 - **Compact foundry models**: Live **OpenVAF OSDI v0.3/v0.4** Verilog-A models are now qualified across all three open PDKs (**22/22** fixtures covering IHP SG13G2 **PSP103** `≤ 0.043%`, SKY130A **BSIM4** `≤ 0.089%`, and GF180MCU D **BSIM4/BSIM3** `≤ 0.023%` at `1.71×–6.05×` speedup vs `ngspice-47`, powering `RustSRAM` 3-corner Liberty characterization; see [Foundry Qualification](docs/foundry-qualification.md)). Built-in non-OSDI `LEVEL=8/14/49/54` remain refused loudly unless provided as `.osdi` libraries.
-- **Analyses**: `.op`, `.dc`, `.tran`, `.ac`, `.noise`, and DC discrete adjoints are supported. `.tf`, `.pz`, `.disto`, `.sens`, and `.step` remain refused loudly.
+- **Analyses**: `.op`, `.dc`, `.tran`, `.ac`, `.noise`, `.sp`, [`.hb`, `.pss`, RF parameter sweeps and pull grids](docs/large-signal-rf.md), and DC discrete adjoints are supported. `.tf`, `.pz`, `.disto` and `.sens` remain unsupported.
 - **Remaining performance trade-offs**: `b4_cmos_100` runs **1.03×** e2e (`0.78×` like-for-like analysis vs `ngspice-47` SPARSE) because tighter LTE tolerances take more internal steps (`5.2×` lower waveform error).
 - **GPU maturity**: Real GPU kernels run in `rustspice-backend-metal` (Apple Silicon Metal DF64 batched DC Newton solver & fused Barrett Ozaki-II FP64 DGEMM/ZGEMM) and `rustspice-backend-cuda-simt::batch` (NVIDIA CUDA FP64 batched DC), with `--device auto` selecting CPU vs GPU by matrix/batch size and per-thread workspace cache fit and falling back safely to CPU whenever no GPU is available; wiring Ozaki-II into 3D Schur-complement / BEM solvers, CUDA-Tile execution, and WebGPU browser dispatch remain future work.
 - **Core independence**: `rustspice-core` and `rustspice-solver` never depend on Python or PyTorch (`rustspice-py` is a separate optional adapter crate).

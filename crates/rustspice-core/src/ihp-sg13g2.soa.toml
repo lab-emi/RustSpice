@@ -1,0 +1,32 @@
+# SPDX-License-Identifier: Apache-2.0
+# Engineering screening thresholds. Confirm with the applicable process manual.
+[npn13G2]
+vce_max = 1.7
+vce_error = 2.2
+vbe_max = 1.1
+dt_max = 85.0
+[npn13G2l]
+vce_max = 2.4
+vbe_max = 1.1
+dt_max = 85.0
+[npn13G2v]
+vce_max = 3.7
+vce_error = 4.5
+vbe_max = 1.1
+dt_max = 85.0
+[sg13_lv_nmos]
+vds_max = 1.32
+vgs_max = 1.32
+[sg13_lv_pmos]
+vds_max = 1.32
+vgs_max = 1.32
+[sg13_hv_nmos]
+vds_max = 3.6
+vgs_max = 3.6
+[sg13_hv_pmos]
+vds_max = 3.6
+vgs_max = 3.6
+[cap_cmim]
+v_max = 5.5
+[cap_rfcmim]
+v_max = 5.5

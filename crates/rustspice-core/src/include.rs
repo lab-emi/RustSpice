@@ -15,7 +15,7 @@ use crate::limits::ResourceLimits;
 pub const MAX_INCLUDE_DEPTH: usize = 16;
 
 /// One physical input line and the main-deck line it is reported at.
-#[derive(Debug)]
+#[derive(Debug, PartialEq)]
 pub(crate) struct SourceLine {
     pub line: usize,
     pub text: String,

@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! Reader diagnostics: every construct the SPICE reader accepts but does not (fully) honour is reported
 //! here instead of being dropped silently (AGENTS.md Rule 7: never silently ignore a semantic construct).
 //!
@@ -595,10 +596,12 @@ pub(crate) fn audit_model_params(
     let honored: &[&str] = match mtype {
         "D" => &[
             "is", "n", "rs", "cjo", "cj0", "vj", "m", "tt", "eg", "xti", "tnom", "bv", "ibv",
-            "ikf", "isr", "nr", "fc",
+            "ikf", "isr", "nr", "fc", "jsw", "ns", "cjp", "php", "mjsw",
         ],
         "R" => &["rsh", "narrow", "short", "defw"],
-        "C" => &["cj", "cjsw", "narrow", "short", "defw"],
+        "C" => &[
+            "cj", "cjsw", "narrow", "short", "defw", "tc1", "tc2", "tnom",
+        ],
         "NPN" | "PNP" => &[
             "is", "bf", "br", "nf", "nr", "vaf", "va", "var", "ikf", "ik", "ikr", "ise", "ne",
             "isc", "nc", "rb", "rc", "re", "cje", "vje", "mje", "cjc", "vjc", "mjc", "fc", "tf",
@@ -757,10 +760,10 @@ impl Elem {
     fn honored(self) -> &'static [&'static str] {
         match self {
             Elem::R => &["r", "w", "l", "m", "tc1", "tc2", "temp", "dtemp"],
-            Elem::C => &["w", "l", "m", "tc1", "tc2", "temp", "dtemp"],
+            Elem::C => &["w", "l", "m", "scale", "tc1", "tc2", "temp", "dtemp"],
             Elem::L => &["m", "tc1", "tc2", "temp", "dtemp"],
             Elem::G => &["m"],
-            Elem::D => &["area", "m", "temp", "dtemp"],
+            Elem::D => &["area", "pj", "m", "temp", "dtemp"],
             Elem::M => &[
                 "w", "l", "m", "temp", "dtemp", "ad", "as", "pd", "ps", "nrd", "nrs",
             ],
@@ -775,9 +778,7 @@ impl Elem {
             Elem::C => &["c", "w", "l", "scale"],
             Elem::L => &["l", "nt", "scale"],
             Elem::G => &["ac"],
-            Elem::D => &[
-                "off", "pj", "sens", "thermal", "lm", "lp", "wm", "wp", "xm", "xp",
-            ],
+            Elem::D => &["off", "sens", "thermal", "lm", "lp", "wm", "wp", "xm", "xp"],
             Elem::M => &["off", "geo", "delvto", "sens", "dtemp_off"],
             Elem::Q | Elem::J | Elem::Z => &["off", "ic", "areab", "areac"],
             Elem::Controlled => &[],
@@ -970,7 +971,7 @@ mod tests {
             ),
             (".frob 1 2\n.op", "unknown card"),
             (".pz out 0 in 0 vol pz", ".pz"),
-            (".step param k 1 2 1\n.op", ".step"),
+            (".step param k 1 2 0\n.op", "sweep range"),
             (".ic V(out) = 1 junk\n.tran 1n 1u", ".ic"),
             ("R3 out 0 1k\nR3 out 0 1k\n.op", "more than once"),
             ("R3 out 0 1k foo=2\n.op", "foo"),
@@ -1023,6 +1024,7 @@ mod tests {
             ".ic V(out) = 1\n.tran 1n 1u",
             ".ic v( out )=1 V(in) = 2\n.tran 1n 1u",
             ".temp 27\n.op",
+            ".step param k 1 2 1\n.op",
             ".options temp=27\n.op",
             ".temp 85\n.options tnom=50\n.op",
             "R3 out 0 1k tc1=0.01 tc2=1e-5 dtemp=10\n.op",

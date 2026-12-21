@@ -1342,14 +1342,14 @@ impl OsdiRuntimeDevice {
         false
     }
 
-    /// Evaluates the DC resistive residual derivative $\partial F_{\text{dev}}(x^*, \theta) / \partial \theta$
-    /// with respect to a real OSDI instance or model parameter at fixed node voltages `voltages`,
-    /// returning `(mna_node_1based, dF_dtheta)` pairs for all non-ground nodes.
-    pub fn eval_dc_residual_param_derivative(
-        &self,
-        voltages: &[f64],
-        param_name: &str,
-    ) -> SimResult<Vec<(usize, f64)>> {
+    /// The actual value after setup, including descriptor defaults. Integer
+    /// selectors and model-only slots are not continuous instance parameters.
+    pub fn real_instance_parameter(&self, name: &str) -> Option<f64> {
+        let (_, v, instance) = self.read_real_parameter(name).ok()?;
+        instance.then_some(v)
+    }
+
+    fn read_real_parameter(&self, param_name: &str) -> SimResult<(&OsdiParamInfo, f64, bool)> {
         let entry = &self.lib.entries[self.desc_idx];
         let key = param_name.to_ascii_lowercase();
         let pinfo = entry.param_lookup.get(&key).ok_or_else(|| {
@@ -1401,6 +1401,19 @@ impl OsdiRuntimeDevice {
             )));
         }
 
+        Ok((pinfo, theta, is_inst_slot))
+    }
+
+    /// Evaluates the DC resistive residual derivative $\partial F_{\text{dev}}(x^*, \theta) / \partial \theta$
+    /// with respect to a real OSDI instance or model parameter at fixed node voltages `voltages`,
+    /// returning `(mna_node_1based, dF_dtheta)` pairs for all non-ground nodes.
+    pub fn eval_dc_residual_param_derivative(
+        &self,
+        voltages: &[f64],
+        param_name: &str,
+    ) -> SimResult<Vec<(usize, f64)>> {
+        let entry = &self.lib.entries[self.desc_idx];
+        let (pinfo, theta, is_inst_slot) = self.read_real_parameter(param_name)?;
         let h = if theta.abs() > 0.0 {
             (theta.abs() * 1e-5).max(1e-12)
         } else {
@@ -1723,6 +1736,63 @@ impl OsdiRuntimeDevice {
             self.reactive_linearization = true;
         }
         Ok(())
+    }
+
+    /// Evaluate resistive and reactive terms at the same phase, with no
+    /// integration history, stale linearization or limiter state from another phase.
+    pub fn harmonic_stamp(
+        &mut self,
+        x: &[f64],
+        time: f64,
+        cond: &mut [f64],
+        rhs: &mut [f64],
+        q: &mut [f64],
+        mut derivative: impl FnMut(usize, usize, f64),
+    ) -> SimResult<()> {
+        self.restore_committed_state();
+        self.linearize(x, true, time, 1.0)?;
+        self.reactive_linearization = false;
+        self.stamp(0.0, cond, rhs);
+        if self.has_react {
+            for (i, &node) in self.node_mna.iter().enumerate() {
+                if node != 0 {
+                    q[node - 1] += self.q_local[i + 1];
+                }
+            }
+            for (j, &(r, c)) in self.jac_nodes.iter().enumerate() {
+                let (r, c) = (self.node_mna[r], self.node_mna[c]);
+                if r != 0 && c != 0 {
+                    derivative(r - 1, c - 1, self.jac_c[j].get());
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Only the five-terminal VBIC descriptor has a thermal fifth pin.
+    pub fn vbic_thermal_node(&self) -> Option<usize> {
+        let entry = &self.lib.entries[self.desc_idx];
+        (entry.num_terminals == 5 && entry.meta.name.to_ascii_lowercase().starts_with("vbic"))
+            .then(|| self.node_mna[4])
+            .filter(|&node| node != 0)
+    }
+
+    /// Resistive current entering one external pin, including collapsed nodes.
+    pub fn terminal_current(&mut self, x: &[f64], pin: usize) -> SimResult<f64> {
+        self.linearize(x, false, 0., 0.)?;
+        let node = self.node_mna[pin];
+        let mut i = 0.;
+        for (k, &n) in self.node_mna.iter().enumerate() {
+            if node == n {
+                i -= self.rhs_local[k + 1];
+            }
+        }
+        for (j, &(r, c)) in self.jac_nodes.iter().enumerate() {
+            if self.node_mna[r] == node {
+                i += self.jac_r[j].get() * self.v_local[c + 1];
+            }
+        }
+        Ok(i)
     }
 
     pub(crate) fn stamp(&self, a0: f64, cond: &mut [f64], rhs: &mut [f64]) {

@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! Time-domain Transient Integrator: trapezoidal rule (default), `BDF-1` and variable-step `BDF-2`, with
 //! local-truncation-error (LTE) step control, waveform breakpoints, `.ic` / `uic` start points and
 //! constant-$h$ LU reuse for linear circuits.
@@ -77,6 +78,9 @@ pub struct TranOptions {
     /// `.options interp`), so that edges shorter than `tstep` are resolved. The `k * tstep` rows are written either
     /// way, with the same values. Extra rows stop once only the remaining grid rows fit in the point budget.
     pub internal_points: bool,
+    /// Explicitly allow the non-dispersive DC-only approximation of Touchstone blocks.
+    #[serde(default)]
+    pub allow_dc_only_snp: bool,
 }
 
 impl Default for TranOptions {
@@ -90,6 +94,7 @@ impl Default for TranOptions {
             chgtol: 1e-14,
             trtol: 7.0,
             internal_points: false,
+            allow_dc_only_snp: false,
         }
     }
 }
@@ -204,6 +209,8 @@ impl TranSink for CollectRows {
 /// High-speed Transient Integrator.
 pub struct TransientSolver {
     pub options: TranOptions,
+    /// Diagnostics from the most recent transient analysis.
+    pub diagnostics: Vec<rustspice_core::Diagnostic>,
     /// Work / memory budgets enforced by `solve_transient`.
     pub limits: ResourceLimits,
     rhs_scratch: Vec<f64>,
@@ -480,11 +487,42 @@ impl TransientSolver {
     pub fn new(options: TranOptions) -> Self {
         Self {
             options,
+            diagnostics: Vec::new(),
             limits: ResourceLimits::default(),
             rhs_scratch: Vec::new(),
             cap_v_prev3: Vec::new(),
             ind_i_prev3: Vec::new(),
         }
+    }
+
+    fn check_touchstone(&mut self, topo: &CompiledTopology) -> SimResult<()> {
+        self.diagnostics.clear();
+        let Some(block) = topo.soa.ext.touchstone_nports.first() else {
+            return Ok(());
+        };
+        let reason = format!(
+            "{}: Touchstone .sNp models in .tran require a passive Vector-Fitted subcircuit (rustems fit --out-spice)",
+            block.name
+        );
+        if !self.options.allow_dc_only_snp {
+            return Err(SimError::TransientFailure {
+                time: 0.0,
+                reason: format!(
+                    "{reason}. Use --allow-dc-only-snp only for a DC-only approximation."
+                ),
+            });
+        }
+        let warning = rustspice_core::Diagnostic {
+            line: 0,
+            severity: rustspice_core::Severity::Warning,
+            code: "dc_only_snp".into(),
+            message: format!(
+                "{reason}. WARNING: --allow-dc-only-snp uses ONLY DC conductance for every Y block and ignores all frequency dependence."
+            ),
+        };
+        eprintln!("{}", warning.render());
+        self.diagnostics.push(warning);
+        Ok(())
     }
 
     /// Runs a transient analysis from `t = 0.0` to `tstop` with output step `tstep`, starting from the
@@ -554,6 +592,7 @@ impl TransientSolver {
         initial_conditions: &rustc_hash::FxHashMap<usize, f64>,
         sink: &mut dyn TranSink,
     ) -> SimResult<TranStats> {
+        self.check_touchstone(topo)?;
         // SPICE timing defaults (PULSE rise / fall = tstep, SIN frequency = 1/tstop, ...) depend on this `.tran`
         // card: resolve them on the source tables for this run and put the card values back afterwards
         let soa = &mut topo.soa;
@@ -705,6 +744,7 @@ impl TransientSolver {
         // short-inductor DC operating-point pivots.
         if !topo.soa.cap_names.is_empty()
             || !topo.soa.ind_names.is_empty()
+            || !topo.soa.rf_series.is_empty()
             || topo.soa.ext.has_tlines()
         {
             Self::update_companion(topo, IntegrationMethod::Bdf1, h_next, 0.0);
@@ -719,6 +759,7 @@ impl TransientSolver {
         let has_reactive = !topo.soa.cap_names.is_empty()
             || !topo.soa.ind_names.is_empty()
             || topo.soa.ext.stores_charge()
+            || !topo.soa.rf_series.is_empty()
             || topo.soa.ext.has_tlines();
         // a linear circuit keeps its steps on the `hmax / 2^k` ladder
         let quantized = is_linear && has_reactive;
@@ -1110,9 +1151,14 @@ impl TransientSolver {
         topo.soa.set_ic_clamps(false);
         let op = op?;
         let x = op.solution;
+        Self::initialize_history(topo, &x)?;
+        Ok((x, op.iterations))
+    }
+
+    fn initialize_history(topo: &mut CompiledTopology, x: &[f64]) -> SimResult<()> {
         for i in 0..topo.soa.cap_names.len() {
-            let vp = DeviceSoaBuffer::node_voltage(&x, topo.soa.cap_n_pos[i]);
-            let vn = DeviceSoaBuffer::node_voltage(&x, topo.soa.cap_n_neg[i]);
+            let vp = DeviceSoaBuffer::node_voltage(x, topo.soa.cap_n_pos[i]);
+            let vn = DeviceSoaBuffer::node_voltage(x, topo.soa.cap_n_neg[i]);
             let vc0 = vp - vn;
             topo.soa.cap_v_prev[i] = vc0;
             topo.soa.cap_v_prev2[i] = vc0;
@@ -1120,15 +1166,20 @@ impl TransientSolver {
         }
         for i in 0..topo.soa.ind_names.len() {
             let il0 = x[topo.soa.ind_branch_idx[i]];
-            let vp = DeviceSoaBuffer::node_voltage(&x, topo.soa.ind_n_pos[i]);
-            let vn = DeviceSoaBuffer::node_voltage(&x, topo.soa.ind_n_neg[i]);
+            let vp = DeviceSoaBuffer::node_voltage(x, topo.soa.ind_n_pos[i]);
+            let vn = DeviceSoaBuffer::node_voltage(x, topo.soa.ind_n_neg[i]);
             topo.soa.ind_i_prev[i] = il0;
             topo.soa.ind_i_prev2[i] = il0;
             topo.soa.ind_v_prev[i] = vp - vn;
         }
         let vt = topo.soa.temp_vt;
-        topo.soa.ext.start_charges(&x, vt)?;
-        Ok((x, op.iterations))
+        for k in 0..topo.soa.rf_series.len() {
+            let (state, rate) = topo.soa.rf_series[k].state(&topo.soa, x);
+            topo.soa.rf_series[k].history = [state; 3];
+            topo.soa.rf_series[k].rate = rate;
+        }
+        topo.soa.ext.start_charges(x, vt)?;
+        Ok(())
     }
 
     /// `uic` start: no operating point. Every capacitor starts at its `ic=` voltage (else the difference of the
@@ -1416,6 +1467,16 @@ impl TransientSolver {
                 self.ind_i_prev3[i],
             );
         }
+        for series in &soa.rf_series {
+            let [a, b, c] = series.history;
+            check(
+                if series.inductive { i_floor } else { o.vntol },
+                series.state(soa, x).0,
+                a,
+                b,
+                c,
+            );
+        }
         // junction and gate charges: the voltage floor carried to charge by the branch capacitance
         soa.ext
             .for_each_builtin_charge(x, soa.temp_vt, |q, q0, q1, q2, c| {
@@ -1482,6 +1543,11 @@ impl TransientSolver {
             soa.ind_veq[a] += m * (a1 * soa.ind_i_prev[b] + a2 * soa.ind_i_prev2[b]);
             soa.ind_veq[b] += m * (a1 * soa.ind_i_prev[a] + a2 * soa.ind_i_prev2[a]);
         }
+        for series in &soa.rf_series {
+            let (r, h) = series.companion(a0, a1, a2, uses_rate);
+            soa.cond_buf[series.cond] = r;
+            soa.rhs_buf[series.rhs] = h;
+        }
         soa.ext.set_charge_history(a1, a2, uses_rate);
         a0
     }
@@ -1508,6 +1574,13 @@ impl TransientSolver {
             topo.soa.ind_v_prev[i] = vl;
         }
         let (a0, vt) = (topo.soa.transient_g_scale, topo.soa.temp_vt);
+        for k in 0..topo.soa.rf_series.len() {
+            let (value, rate) = topo.soa.rf_series[k].state(&topo.soa, x);
+            let series = &mut topo.soa.rf_series[k];
+            series.history.rotate_right(1);
+            series.history[0] = value;
+            series.rate = rate;
+        }
         topo.soa.ext.commit_sampled_charges(x, a0, vt);
         topo.soa.ext.commit_tlines(t, x);
     }
@@ -1622,6 +1695,7 @@ impl<'a> TransientSession<'a> {
         initial_conditions: &rustc_hash::FxHashMap<usize, f64>,
         mut sink: Option<&'a mut dyn TranSink>,
     ) -> SimResult<Self> {
+        solver.check_touchstone(topo)?;
         let TranSpec {
             tstep,
             tstop,
@@ -1758,6 +1832,7 @@ impl<'a> TransientSession<'a> {
         let mut h_next = RESTART_FRACTION * hmax;
         if !topo.soa.cap_names.is_empty()
             || !topo.soa.ind_names.is_empty()
+            || !topo.soa.rf_series.is_empty()
             || topo.soa.ext.has_tlines()
         {
             TransientSolver::update_companion(topo, IntegrationMethod::Bdf1, h_next, 0.0);
@@ -1772,6 +1847,7 @@ impl<'a> TransientSession<'a> {
         let has_reactive = !topo.soa.cap_names.is_empty()
             || !topo.soa.ind_names.is_empty()
             || topo.soa.ext.stores_charge()
+            || !topo.soa.rf_series.is_empty()
             || topo.soa.ext.has_tlines();
         let quantized = is_linear && has_reactive;
         let land_rows = !is_linear || !has_reactive;
@@ -1841,6 +1917,61 @@ impl<'a> TransientSession<'a> {
             rejected_steps: 0,
             finished: false,
         })
+    }
+
+    pub(crate) fn checkpoint(&self) -> CompiledTopology {
+        self.topo.clone()
+    }
+
+    /// Each shooting sensitivity starts from the same committed device
+    /// checkpoint. Recompute charges, including all OSDI internal nodes,
+    /// for the perturbed initial state before restarting the integrator.
+    pub(crate) fn restart_period(
+        &mut self,
+        base: &CompiledTopology,
+        t: f64,
+        x: &[f64],
+    ) -> SimResult<()> {
+        *self.topo = base.clone();
+        let s = &mut self.topo.soa;
+        s.ext.restore_committed_state();
+        s.update_sources_at_time(Some(t));
+        let lines = std::mem::take(&mut s.ext.tlines);
+        let lossy = std::mem::take(&mut s.ext.ltra);
+        TransientSolver::initialize_history(self.topo, x)?;
+        self.topo.soa.ext.tlines = lines;
+        self.topo.soa.ext.ltra = lossy;
+        self.solver
+            .cap_v_prev3
+            .copy_from_slice(&self.topo.soa.cap_v_prev);
+        self.solver
+            .ind_i_prev3
+            .copy_from_slice(&self.topo.soa.ind_i_prev);
+        NonlinearSolver::sync_device_voltages(self.topo, x);
+        self.t = t;
+        self.t_hist = [t; 3];
+        self.n_hist = 1;
+        self.x_trial.copy_from_slice(x);
+        self.x_acc.copy_from_slice(x);
+        self.x_acc_prev.copy_from_slice(x);
+        self.x_acc_prev2.copy_from_slice(x);
+        self.stage = Stage::Startup;
+        self.fast_edge = false;
+        self.jump_restart = false;
+        self.h_next = self.hmax * RESTART_FRACTION;
+        self.last_bp = t;
+        self.next_src_bp =
+            TransientSolver::next_source_breakpoint(&self.topo.soa, t, self.teps, self.tstop);
+        self.grid = OutputGrid::new(self.tstop, self.tstop, 0.);
+        self.grid.advance();
+        self.n_rows = 0;
+        self.last_row_t = None;
+        self.factored_scale = None;
+        self.factor_cache.clear();
+        self.linear_solver.invalidate_factorization();
+        self.accepted_steps = 0;
+        self.rejected_steps = 0;
+        Ok(())
     }
 
     /// Resolves a circuit node name (case-insensitive) to a [`NodeHandle`].

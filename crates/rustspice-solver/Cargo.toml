@@ -9,6 +9,7 @@ repository.workspace = true
 description = "Multi-Regime Fast Sparse Linear Solver, Predictor-Corrector Damped Newton-Raphson, Transient BDF/Trap, and Discrete Adjoint Sensitivity Engine"
 
 [dependencies]
+num-complex.workspace = true
 faer.workspace = true
 pulp.workspace = true
 rayon.workspace = true

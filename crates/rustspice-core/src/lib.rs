@@ -14,6 +14,7 @@ pub mod mos_models;
 pub mod netlist;
 pub mod osdi;
 pub mod precision;
+pub mod rf;
 pub mod soa;
 pub mod sparse;
 pub mod temperature;
@@ -42,3 +43,4 @@ pub use soa::{
 };
 pub use sparse::{CscGatherTable, CscMatrix, CsrMatrix, GatherTerm, JaggedTerms};
 pub use touchstone::TouchstoneNetwork;
+pub mod watchdog;

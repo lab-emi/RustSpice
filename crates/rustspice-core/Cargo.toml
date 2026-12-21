@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: Apache-2.0
 [package]
 name = "rustspice-core"
 version.workspace = true
@@ -9,6 +10,8 @@ repository.workspace = true
 description = "Core Netlist AST, Zero-Copy SPICE Parser, 64-Byte Aligned SoA Storage, Conflict-Free CSC Gather Tables, Df64 Precision, and OSDI Interface"
 
 [dependencies]
+num-complex.workspace = true
+toml.workspace = true
 libc = "0.2"
 libloading.workspace = true
 rayon.workspace = true

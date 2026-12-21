@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: Apache-2.0
 //! 64-byte cache-line aligned Structure-of-Arrays (`DeviceSoaBuffer`) and pre-compiled
 //! conflict-free sparse matrix topology (`CompiledTopology`).
 
@@ -141,6 +142,8 @@ pub struct DeviceSoaBuffer {
     pub limiter_active: bool,
     /// Circuit node names by 1-based node id (`node_names[0]` is ground); used for diagnostics only.
     pub node_names: Vec<String>,
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub parallel_weights: std::collections::BTreeMap<String, f64>,
 
     // --- Resistors (SoA) ---
     pub res_names: Vec<String>,
@@ -217,6 +220,13 @@ pub struct DeviceSoaBuffer {
     pub vsrc_portnum: Vec<Option<usize>>,
     #[serde(default)]
     pub vsrc_z0: Vec<f64>,
+    #[serde(default)]
+    pub vsrc_z0_imag: Vec<f64>,
+    /// Switchable branch self-stamp for RF ports during the .sp bias solve.
+    #[serde(default)]
+    pub rf_bias_stamps: Vec<(usize, f64)>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub rf_series: Vec<crate::rf::Series>,
     pub vsrc_branch_buf_idx: Vec<u32>,
     pub vsrc_rhs_buf_idx: Vec<u32>,
 
@@ -350,6 +360,12 @@ impl DeviceSoaBuffer {
     /// Updates independent voltage and current source waveforms for time `t` (or DC if `None`).
     pub fn update_sources_at_time(&mut self, t: Option<f64>) {
         self.transient_time = t.unwrap_or(0.0);
+        if !self.is_transient || t.is_none() {
+            for port in &self.rf_series {
+                self.cond_buf[port.cond] = 0.;
+                self.rhs_buf[port.rhs] = 0.;
+            }
+        }
         for (i, wf) in self.vsrc_waveforms.iter().enumerate() {
             let v = match t {
                 Some(time) => wf.evaluate_at(time),
@@ -914,6 +930,71 @@ fn level1_effective(m: &crate::netlist::MosfetModelParams, tnom: f64) -> SimResu
     })
 }
 
+// A zero-series-resistance line equates the voltage differences at its
+// two ends in the DC limit. Only reserve bias terminations for components
+// with multiple ideal constraints (including a shorted stub). In particular
+// an unrelated line must not change a transistor's RF port bias.
+fn line_bias_ports(net: &Netlist) -> rustc_hash::FxHashSet<(usize, usize)> {
+    use rustc_hash::{FxHashMap, FxHashSet};
+    let mut result = FxHashSet::default();
+    if net.tlines.is_empty() && net.ltras.is_empty() {
+        return result;
+    }
+    let mut edges = FxHashMap::<_, Vec<_>>::default();
+    let mut connect = |p1, n1, p2, n2| {
+        let a = terminal_pair(p1, n1);
+        let b = terminal_pair(p2, n2);
+        edges.entry(a).or_default().push(b);
+        edges.entry(b).or_default().push(a);
+    };
+    for t in &net.tlines {
+        connect(t.p1_pos, t.p1_neg, t.p2_pos, t.p2_neg);
+    }
+    for o in &net.ltras {
+        if net.ltra_models.get(&o.model).is_some_and(|m| m.r == 0.0) {
+            connect(o.p1_pos, o.p1_neg, o.p2_pos, o.p2_neg);
+        }
+    }
+    let mut fixed = FxHashMap::<_, usize>::default();
+    for nodes in net
+        .v_sources
+        .iter()
+        .map(|v| terminal_pair(v.n_pos, v.n_neg))
+        .chain(
+            net.inductors
+                .iter()
+                .map(|l| terminal_pair(l.n_pos, l.n_neg)),
+        )
+    {
+        *fixed.entry(nodes).or_default() += 1;
+    }
+    let mut seen = FxHashSet::default();
+    for &start in edges.keys() {
+        if seen.contains(&start) {
+            continue;
+        }
+        let mut pending = vec![start];
+        let mut component = Vec::new();
+        let mut count = 0;
+        while let Some(pair) = pending.pop() {
+            if seen.insert(pair) {
+                component.push(pair);
+                count +=
+                    fixed.get(&pair).copied().unwrap_or_default() + usize::from(pair.0 == pair.1);
+                pending.extend(&edges[&pair]);
+            }
+        }
+        if count > 1 {
+            result.extend(component);
+        }
+    }
+    result
+}
+
+fn terminal_pair(p: usize, n: usize) -> (usize, usize) {
+    (p.min(n), p.max(n))
+}
+
 /// Compiles a parsed [`Netlist`] into a 64-byte aligned [`DeviceSoaBuffer`] and a conflict-free
 /// [`CscGatherTable`] + [`CscMatrix`].
 pub fn compile_netlist(netlist: &Netlist) -> SimResult<CompiledTopology> {
@@ -952,6 +1033,35 @@ pub fn compile_netlist(netlist: &Netlist) -> SimResult<CompiledTopology> {
                 n_pos: d.n_anode,
                 n_neg: anode,
                 resistance: m.rs / d.area,
+            });
+        }
+        // The sidewall can have its own emission coefficient and built-in
+        // potential. Keep both junctions behind the same series resistance.
+        if d.pj > 0.0 && (m.jsw > 0.0 || m.cjp > 0.0) {
+            let sidewall = crate::netlist::DiodeModelParams {
+                is: m.jsw,
+                n: m.ns.unwrap_or(m.n),
+                cjo: m.cjp,
+                vj: m.php.unwrap_or(1.0),
+                m: m.mjsw.unwrap_or(0.33),
+                ..m.clone()
+            };
+            let (is, n, cj0, vj) = diode_at_temperature(netlist, d, &sidewall)?;
+            ext.junctions.push(Junction {
+                name: format!("{}#sidewall", d.name),
+                anode,
+                cathode: d.n_cathode,
+                is: is * d.pj,
+                n,
+                xbv: f64::INFINITY,
+                ikf: f64::INFINITY,
+                cj0: cj0 * d.pj,
+                vj,
+                m: sidewall.m,
+                fc: m.fc.unwrap_or(0.5),
+                tt: m.tt,
+                cubic_reverse: true,
+                ..Default::default()
             });
         }
         let is = is_t * d.area;
@@ -1510,6 +1620,7 @@ pub fn compile_netlist(netlist: &Netlist) -> SimResult<CompiledTopology> {
         is_transient: false,
         transient_g_scale: 0.0,
         node_names,
+        parallel_weights: netlist.parallel_weights.clone(),
         ..Default::default()
     };
 
@@ -1612,6 +1723,23 @@ pub fn compile_netlist(netlist: &Netlist) -> SimResult<CompiledTopology> {
     }
 
     // 4. Independent Voltage Sources
+    let bias_ports = line_bias_ports(netlist);
+    let rf_reference = netlist
+        .v_sources
+        .iter()
+        .find_map(|s| match &s.waveform {
+            SourceWaveform::Rf { tones, .. } => tones.first().map(|t| t.freq),
+            _ => None,
+        })
+        .or_else(|| netlist.rf.pss.as_ref().map(|p| p.fund))
+        .or_else(|| {
+            netlist
+                .rf
+                .hb
+                .as_ref()
+                .and_then(|h| h.tones.first().copied())
+        })
+        .or_else(|| netlist.rf.pull.as_ref().and_then(|p| p.freq));
     for (v_idx, vs) in netlist.v_sources.iter().enumerate() {
         let br = num_nodes + v_idx;
         let br_cond_idx = soa.cond_buf.len() as u32;
@@ -1629,7 +1757,42 @@ pub fn compile_netlist(netlist: &Netlist) -> SimResult<CompiledTopology> {
         soa.vsrc_ac_mag.push(vs.ac_mag);
         soa.vsrc_ac_phase_deg.push(vs.ac_phase_deg);
         soa.vsrc_portnum.push(vs.portnum);
-        soa.vsrc_z0.push(vs.z0);
+        soa.vsrc_z0.push(vs.z0.re);
+        soa.vsrc_z0_imag.push(vs.z0.im);
+        if vs.portnum.is_some() && netlist.rf.large_signal() {
+            let slot = soa.cond_buf.len() as u32;
+            soa.cond_buf.push(vs.z0.re);
+            matrix_stamps.push((br, br, slot, -1.0, true));
+            if let Some(f) = rf_reference.filter(|_| vs.z0.im != 0.) {
+                let omega = std::f64::consts::TAU * f;
+                let inductive = vs.z0.im > 0.;
+                let value = if inductive {
+                    vs.z0.im / omega
+                } else {
+                    -1. / (omega * vs.z0.im)
+                };
+                let cond = soa.cond_buf.len();
+                let rhs = soa.rhs_buf.len();
+                soa.cond_buf.push(0.);
+                soa.rhs_buf.push(0.);
+                matrix_stamps.push((br, br, cond as u32, -1., false));
+                rhs_stamps.push((br, rhs as u32, 1.));
+                soa.rf_series.push(crate::rf::Series {
+                    source: v_idx,
+                    cond,
+                    rhs,
+                    inductive,
+                    value,
+                    history: [0.; 3],
+                    rate: 0.,
+                });
+            }
+        } else if vs.portnum.is_some() && bias_ports.contains(&terminal_pair(vs.n_pos, vs.n_neg)) {
+            let slot = soa.cond_buf.len();
+            soa.cond_buf.push(0.0);
+            soa.rf_bias_stamps.push((slot, vs.z0.re));
+            matrix_stamps.push((br, br, slot as u32, -1.0, false));
+        }
         soa.vsrc_branch_buf_idx.push(br_cond_idx);
         soa.vsrc_rhs_buf_idx.push(rhs_idx);
 

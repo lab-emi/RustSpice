@@ -13,13 +13,14 @@
 pub mod ac;
 pub mod adjoint;
 pub mod batch_dc;
+pub mod hb;
 pub(crate) mod klu;
 pub mod linear;
 pub mod nonlinear;
 pub mod simulator;
 pub mod transient;
 
-pub use ac::{AcResult, NPortSAdjoint, NoiseResult, SpResult};
+pub use ac::{AcResult, NPortSAdjoint, NoiseResult, SpMetricAdjoints, SpResult};
 pub use adjoint::{AdjointGradientResult, AdjointSensitivityEngine, ParameterGradSpec};
 pub use batch_dc::{BatchDcEngine, BatchDcRun};
 pub use linear::{AdaptiveSparseSolver, LinearSolverKind};

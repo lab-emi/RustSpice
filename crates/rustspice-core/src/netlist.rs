@@ -1,5 +1,7 @@
+// SPDX-License-Identifier: Apache-2.0
 //! High-speed zero-copy SPICE netlist parser and programmatic [`CircuitBuilder`] API.
 
+use num_complex::Complex64;
 use rustc_hash::{FxHashMap, FxHashSet};
 use serde::{Deserialize, Serialize};
 
@@ -89,6 +91,11 @@ pub fn parse_spice_number(raw: &str, params: &FxHashMap<String, f64>) -> Option<
 pub enum SourceWaveform {
     /// Constant DC value.
     Dc(f64),
+    /// A Thevenin generator with one or two independently phased tones.
+    Rf {
+        dc: f64,
+        tones: Vec<crate::rf::Tone>,
+    },
     /// Periodic trapezoidal pulse: `PULSE(v1 v2 td tr tf pw per)`.
     Pulse {
         dc_val: f64,
@@ -148,6 +155,7 @@ impl SourceWaveform {
     pub fn dc_value(&self) -> f64 {
         match self {
             Self::Dc(v) => *v,
+            Self::Rf { dc, .. } => *dc,
             Self::Pulse { dc_val, .. }
             | Self::Sin { dc_val, .. }
             | Self::Exp { dc_val, .. }
@@ -188,7 +196,7 @@ impl SourceWaveform {
                 fill(fc, 1.0 / tstop);
                 fill(fs, 1.0 / tstop);
             }
-            Self::Dc(_) | Self::Pwl { .. } => {}
+            Self::Dc(_) | Self::Rf { .. } | Self::Pwl { .. } => {}
         }
     }
 
@@ -199,6 +207,7 @@ impl SourceWaveform {
         const DEG: f64 = std::f64::consts::PI / 180.0;
         match self {
             Self::Dc(v) => *v,
+            Self::Rf { dc, tones } => *dc + tones.iter().map(|tone| tone.at(t)).sum::<f64>(),
             &Self::Pulse {
                 v1,
                 v2,
@@ -336,7 +345,7 @@ impl SourceWaveform {
             })
         };
         match self {
-            Self::Dc(_) | Self::Sffm { .. } => None,
+            Self::Dc(_) | Self::Rf { .. } | Self::Sffm { .. } => None,
             &Self::Pulse {
                 td,
                 tr,
@@ -406,6 +415,17 @@ impl SourceWaveform {
 /// SPICE `.model ... D(...)` parameters.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct DiodeModelParams {
+    /// Perimeter junction (saturation current and capacitance per metre).
+    #[serde(default)]
+    pub jsw: f64,
+    #[serde(default)]
+    pub ns: Option<f64>,
+    #[serde(default)]
+    pub cjp: f64,
+    #[serde(default)]
+    pub php: Option<f64>,
+    #[serde(default)]
+    pub mjsw: Option<f64>,
     pub name: String,
     pub is: f64,
     pub n: f64,
@@ -447,6 +467,11 @@ impl Default for DiodeModelParams {
     fn default() -> Self {
         Self {
             name: "D".to_string(),
+            jsw: 0.0,
+            ns: None,
+            cjp: 0.0,
+            php: None,
+            mjsw: None,
             is: 1e-14,
             n: 1.0,
             rs: 0.0,
@@ -472,6 +497,8 @@ impl DiodeModelParams {
     /// injection, recombination current or charge storage).
     pub fn is_extended(&self) -> bool {
         self.rs > 0.0
+            || self.jsw > 0.0
+            || self.cjp > 0.0
             || self.bv.is_some()
             || self.ikf.is_some()
             || self.isr.is_some()
@@ -655,6 +682,12 @@ pub struct ResistorModel {
 /// `L' = L - SHORT`.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct CapacitorModel {
+    #[serde(default)]
+    pub tc1: f64,
+    #[serde(default)]
+    pub tc2: f64,
+    #[serde(default)]
+    pub tnom: Option<f64>,
     pub cj: f64,
     pub cjsw: f64,
     pub narrow: f64,
@@ -733,12 +766,36 @@ pub struct VoltageSourceInstance {
     #[serde(default)]
     pub portnum: Option<usize>,
     /// RF port reference impedance in Ohms (`z0 <val>`, default `50.0`).
-    #[serde(default = "default_rf_z0")]
-    pub z0: f64,
+    #[serde(default = "default_rf_z0", with = "port_impedance")]
+    pub z0: Complex64,
 }
 
-fn default_rf_z0() -> f64 {
-    50.0
+fn default_rf_z0() -> Complex64 {
+    50.0.into()
+}
+
+// Preserve the scalar representation for all existing real-port netlists.
+mod port_impedance {
+    use super::*;
+    pub fn serialize<S: serde::Serializer>(z: &Complex64, s: S) -> Result<S::Ok, S::Error> {
+        if z.im == 0.0 {
+            s.serialize_f64(z.re)
+        } else {
+            (z.re, z.im).serialize(s)
+        }
+    }
+    pub fn deserialize<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Complex64, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(untagged)]
+        enum Value {
+            Real(f64),
+            Pair(f64, f64),
+        }
+        Ok(match Value::deserialize(d)? {
+            Value::Real(r) => r.into(),
+            Value::Pair(r, x) => Complex64::new(r, x),
+        })
+    }
 }
 
 /// Linear Touchstone `.sNp` multi-port network element (`Y<name> <nodes...> file="<path.sNp>"`).
@@ -767,6 +824,9 @@ pub struct CurrentSourceInstance {
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct DiodeInstance {
+    /// Junction perimeter, metres, including the instance multiplier.
+    #[serde(default)]
+    pub pj: f64,
     pub name: String,
     pub n_anode: usize,
     pub n_cathode: usize,
@@ -1215,6 +1275,9 @@ pub struct Netlist {
     /// mapping to MNA matrix indices `0..(node_names.len() - 1)`.
     pub node_names: Vec<String>,
     pub node_map: FxHashMap<String, usize>,
+    /// Effective multiplicity of devices behind a weighted subcircuit boundary.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub parallel_weights: std::collections::BTreeMap<String, f64>,
     pub params: FxHashMap<String, f64>,
     pub diode_models: FxHashMap<String, DiodeModelParams>,
     pub mosfet_models: FxHashMap<String, MosfetModelParams>,
@@ -1289,6 +1352,18 @@ pub struct Netlist {
     #[serde(default)]
     pub transient_gear: bool,
     pub analyses: Vec<AnalysisCmd>,
+    #[serde(default, skip_serializing_if = "crate::rf::Cards::empty")]
+    pub rf: crate::rf::Cards,
+    #[serde(skip)]
+    pub instance_pins: Vec<crate::rf::InstancePins>,
+    /// Source provenance for differentiating hierarchical compact-model cards.
+    #[serde(skip)]
+    pub hierarchy: Option<std::sync::Arc<Hierarchy>>,
+    /// Multipliers folded into primitive area or passive values by the reader.
+    #[serde(skip)]
+    pub folded_m: std::collections::BTreeMap<String, f64>,
+    #[serde(skip)]
+    pub capacitor_scale: std::collections::BTreeMap<String, f64>,
     /// Circuit temperature, °C (`.temp`, `.options temp=`; `None` = 27 °C).
     #[serde(default)]
     pub temp: Option<f64>,
@@ -1374,6 +1449,15 @@ impl Netlist {
         // the derived `.op` value last: a non-finite argument is reported by its own name first
         fn waveform_fields(w: &SourceWaveform) -> Vec<(&'static str, f64)> {
             match w {
+                SourceWaveform::Rf { dc, tones } => std::iter::once(("bias", *dc))
+                    .chain(tones.iter().flat_map(|t| {
+                        [
+                            ("amplitude", t.peak),
+                            ("frequency", t.freq),
+                            ("phase", t.phase),
+                        ]
+                    }))
+                    .collect(),
                 SourceWaveform::Dc(v) => vec![("dc value", *v)],
                 SourceWaveform::Pulse { dc_val, v1, v2, .. } => vec![
                     ("PULSE v1", *v1),
@@ -1537,7 +1621,7 @@ impl CircuitBuilder {
             ac_mag: 0.0,
             ac_phase_deg: 0.0,
             portnum: None,
-            z0: 50.0,
+            z0: default_rf_z0(),
         });
         self
     }
@@ -1568,6 +1652,7 @@ impl CircuitBuilder {
                 ..Default::default()
             });
         self.netlist.diodes.push(DiodeInstance {
+            pj: 0.0,
             name: name.to_string(),
             n_anode: a,
             n_cathode: c,
@@ -1823,6 +1908,9 @@ pub enum LinearKind {
 /// Polynomial temperature coefficients of one R / C / L: `value(T) = nominal (1 + tc1 dT + tc2 dT^2)`.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct LinearTc {
+    /// Model nominal temperature, overriding the circuit default.
+    #[serde(default)]
+    pub tnom: Option<f64>,
     pub kind: LinearKind,
     pub index: usize,
     /// Value at the nominal temperature.
@@ -1835,6 +1923,7 @@ pub struct LinearTc {
 }
 
 struct PendingTc {
+    tnom: Option<f64>,
     kind: LinearKind,
     index: usize,
     tc1: f64,
@@ -1870,7 +1959,7 @@ impl Netlist {
         let tnom = self.tnom.unwrap_or(crate::temperature::DEFAULT_TEMP_C);
         for k in 0..self.linear_tc.len() {
             let tc = self.linear_tc[k].clone();
-            let dt = tc.temp.unwrap_or(t) + tc.dtemp - tnom;
+            let dt = tc.temp.unwrap_or(t) + tc.dtemp - tc.tnom.unwrap_or(tnom);
             let f = crate::temperature::tc_factor(tc.tc1, tc.tc2, dt);
             let (name, value) = self.linear_value_mut(tc.kind, tc.index);
             if f <= 0.0 {
@@ -1891,14 +1980,21 @@ impl PendingTc {
         kind: LinearKind,
         index: usize,
         kv: &FxHashMap<String, f64>,
+        model: Option<&CapacitorModel>,
         line: usize,
     ) {
         let get = |k: &str| kv.get(k).copied();
-        let (tc1, tc2) = (get("tc1").unwrap_or(0.0), get("tc2").unwrap_or(0.0));
+        let tc1 = get("tc1")
+            .or_else(|| model.map(|m| m.tc1))
+            .unwrap_or_default();
+        let tc2 = get("tc2")
+            .or_else(|| model.map(|m| m.tc2))
+            .unwrap_or_default();
         if tc1 == 0.0 && tc2 == 0.0 {
             return;
         }
         state.pending_tc.push(PendingTc {
+            tnom: model.and_then(|m| m.tnom),
             kind,
             index,
             tc1,
@@ -2007,7 +2103,73 @@ fn parse_source(
     limits: &ResourceLimits,
     extra_osdi: &[std::path::PathBuf],
 ) -> SimResult<Netlist> {
-    let physical = crate::include::expand(src, deck, limits)?;
+    parse_point(src, deck, limits, extra_osdi, &Default::default())
+}
+
+/// Apply step values before resolving dependent parameters, conditions and instance scopes.
+pub fn parse_point(
+    src: &str,
+    deck: Option<&std::path::Path>,
+    limits: &ResourceLimits,
+    extra_osdi: &[std::path::PathBuf],
+    overrides: &std::collections::BTreeMap<String, f64>,
+) -> SimResult<Netlist> {
+    let source = std::sync::Arc::new(Hierarchy {
+        physical: crate::include::expand(src, deck, limits)?.into(),
+        deck: deck.map(ToOwned::to_owned),
+        limits: *limits,
+        extra_osdi: extra_osdi.to_vec(),
+        overrides: overrides.clone(),
+        weighted: Default::default(),
+    });
+    source.expand(None)
+}
+
+/// Re-specialize model and passive expressions with a single local override.
+/// Keep the original include snapshot and expansion budgets. No global
+/// parameter mutation or text replacement is involved.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Hierarchy {
+    physical: std::sync::Arc<[crate::include::SourceLine]>,
+    deck: Option<std::path::PathBuf>,
+    limits: ResourceLimits,
+    extra_osdi: Vec<std::path::PathBuf>,
+    overrides: std::collections::BTreeMap<String, f64>,
+    weighted: std::collections::BTreeSet<String>,
+}
+
+impl Hierarchy {
+    /// Use a continuous terminal-current multiplier even at integral m.
+    pub fn weighted(&self, names: std::collections::BTreeSet<String>) -> SimResult<Netlist> {
+        let mut source = self.clone();
+        source.weighted.extend(names);
+        std::sync::Arc::new(source).expand(None)
+    }
+    pub fn with_parameter(
+        self: &std::sync::Arc<Self>,
+        name: &str,
+        key: &str,
+        value: f64,
+    ) -> SimResult<Netlist> {
+        self.expand(Some((name, key, value)))
+    }
+    fn expand(
+        self: &std::sync::Arc<Self>,
+        change: Option<(&str, &str, f64)>,
+    ) -> SimResult<Netlist> {
+        parse_hierarchy(self, change)
+    }
+}
+
+fn parse_hierarchy(
+    source: &std::sync::Arc<Hierarchy>,
+    change: Option<(&str, &str, f64)>,
+) -> SimResult<Netlist> {
+    let physical = &source.physical;
+    let limits = &source.limits;
+    let deck = source.deck.as_deref();
+    let extra_osdi = &source.extra_osdi;
+    let overrides = &source.overrides;
     let mut sink = DiagSink::new();
     let mut logical_lines: Vec<(usize, String)> = Vec::new();
     let mut title = String::from("Untitled SPICE Deck");
@@ -2200,8 +2362,10 @@ fn parse_source(
             continue;
         }
         if subckt_depth == 0 {
-            if is_card(".param") {
-                match crate::expr::split_assignments(&line[6..]) {
+            if is_card(".param") || is_card(".params") {
+                match crate::expr::split_assignments(
+                    &line[line.split_whitespace().next().unwrap().len()..],
+                ) {
                     Ok(defs) => {
                         for (k, v) in defs {
                             param_lines.insert(k.clone(), line_no);
@@ -2224,6 +2388,28 @@ fn parse_source(
         }
         non_param_lines.push((line_no, line));
     }
+    let mut point = overrides.clone();
+    for (line_no, line) in &non_param_lines {
+        if line
+            .split_whitespace()
+            .next()
+            .is_some_and(|s| s.eq_ignore_ascii_case(".step"))
+        {
+            let axis = crate::rf::Step::parse(line).map_err(|message| SimError::ParseError {
+                line: *line_no,
+                message,
+            })?;
+            if axis.name != "temp" {
+                point.entry(axis.name).or_insert(axis.values[0]);
+            }
+        }
+    }
+    param_defs.retain(|(k, _)| !point.contains_key(k));
+    param_defs.extend(
+        point
+            .iter()
+            .map(|(key, value)| (key.clone(), format!("{value:e}"))),
+    );
     for (name, reason) in crate::expr::resolve_params(&param_defs, &mut netlist.params, &funcs) {
         sink.fatal(
             param_lines.get(&name).copied().unwrap_or(0),
@@ -2362,7 +2548,14 @@ fn parse_source(
         &global_nodes,
         limits,
         mos_geometry,
+        &source.weighted,
+        change,
     )?;
+    if !expanded.instance_pins.is_empty() {
+        netlist.hierarchy = Some(source.clone());
+    }
+    netlist.parallel_weights = expanded.parallel_weights;
+    netlist.instance_pins = expanded.instance_pins;
     for (line_no, line) in expanded.models {
         parse_model_card(line_no, &line, &mut netlist, &osdi_modules, &mut sink)?;
     }
@@ -2411,10 +2604,11 @@ fn parse_source(
             "device temperature",
             p.line,
         )?;
-        let f = crate::temperature::tc_factor(p.tc1, p.tc2, t - tnom);
+        let f = crate::temperature::tc_factor(p.tc1, p.tc2, t - p.tnom.unwrap_or(tnom));
         let (_, nominal) = netlist.linear_value_mut(p.kind, p.index);
         let nominal = *nominal;
         netlist.linear_tc.push(LinearTc {
+            tnom: p.tnom,
             kind: p.kind,
             index: p.index,
             nominal,
@@ -2444,7 +2638,7 @@ fn parse_source(
         }
     }
 
-    if netlist.analyses.is_empty() {
+    if netlist.analyses.is_empty() && netlist.rf.hb.is_none() && netlist.rf.pss.is_none() {
         netlist.analyses.push(AnalysisCmd::Op);
         if sink.has(code::IGNORED_ANALYSIS) {
             sink.warn(
@@ -2729,6 +2923,8 @@ fn needs_instance_model_scope(line: &str) -> bool {
 
 #[derive(Default)]
 struct ExpandedDeck {
+    instance_pins: Vec<crate::rf::InstancePins>,
+    parallel_weights: std::collections::BTreeMap<String, f64>,
     lines: Vec<(usize, String)>,
     models: Vec<(usize, String)>,
 }
@@ -2740,6 +2936,11 @@ struct ExpandFrame<'a> {
     lines: std::borrow::Cow<'a, [(usize, String)]>,
     models: &'a CompactModelCards,
     next: usize,
+    /// Re-enter the definition with a fresh name for each independent cell.
+    copies: usize,
+    copy: usize,
+    prefix_len: usize,
+    weight: f64,
     prefix: String,
     port_map: FxHashMap<String, String>,
     /// Parameters of this instance and of the instances around it (looked up before the circuit-wide ones).
@@ -2760,6 +2961,47 @@ fn expansion_limit(
     }
 }
 
+/// Evaluate *value fields* before discarding the local scope. Keep node
+/// names and model names untouched, even when they shadow parameters.
+fn passive_fields(line: &str, scope: crate::expr::Scope<'_>) -> Result<Option<String>, String> {
+    let tokens: Vec<_> = line.split_whitespace().collect();
+    if tokens.len() < 4 {
+        return Ok(None);
+    }
+    let start = 3 + assignment_start(&tokens[3..]);
+    let mut fields = tokens[..start].join(" ");
+    if let Some(v) = scope
+        .lookup(&tokens[3].to_ascii_lowercase())
+        .filter(|_| start > 3)
+    {
+        fields = format!(
+            "{} {v:e} {}",
+            tokens[..3].join(" "),
+            tokens[4..start].join(" ")
+        );
+    }
+    if start == tokens.len() {
+        return Ok(Some(fields));
+    }
+    for (key, expr) in crate::expr::split_assignments(&tokens[start..].join(" "))? {
+        // Preserve the usual numeric suffix diagnostics on plain literals.
+        let value = if expr.parse::<f64>().is_ok() {
+            expr
+        } else if let Ok(value) = crate::expr::eval(&expr, scope) {
+            format!("{value:e}")
+        } else if matches!(
+            key.as_str(),
+            "r" | "l" | "c" | "m" | "w" | "scale" | "ic" | "tc1" | "tc2"
+        ) {
+            return Err(format!("invalid {key} expression `{expr}`"));
+        } else {
+            expr
+        };
+        fields.push_str(&format!(" {key}={value}"));
+    }
+    Ok(Some(fields))
+}
+
 /// Flattens `X` instances depth-first with an explicit stack (same card order as plain recursion).
 ///
 /// * every `{...}` / `'...'` expression of a flattened card is evaluated in the scope of its instance (the
@@ -2769,6 +3011,7 @@ fn expansion_limit(
 ///   spelled out;
 /// * `limits.max_subckt_depth`, `limits.max_expanded_cards` (instance + element cards visited) and
 ///   `limits.max_expanded_bytes` (flattened text) are enforced while expanding.
+#[allow(clippy::too_many_arguments)]
 fn expand_subcircuits(
     top_lines: &[(usize, String)],
     subckts: &FxHashMap<String, SubcktDef>,
@@ -2777,6 +3020,8 @@ fn expand_subcircuits(
     global_nodes: &FxHashSet<String>,
     limits: &ResourceLimits,
     mos_geometry: MosGeometryOptions,
+    weighted: &std::collections::BTreeSet<String>,
+    change: Option<(&str, &str, f64)>,
 ) -> SimResult<ExpandedDeck> {
     let crate::expr::Scope { globals, funcs, .. } = scope;
     let mut out = ExpandedDeck {
@@ -2793,12 +3038,23 @@ fn expand_subcircuits(
         models: compact_models,
         next: 0,
         prefix: String::new(),
+        copies: 1,
+        copy: 1,
+        prefix_len: 0,
+        weight: 1.0,
         port_map: FxHashMap::default(),
         locals: FxHashMap::default(),
     }];
 
     while let Some(frame) = stack.last_mut() {
         let Some((line_no, raw_line)) = frame.lines.get(frame.next).cloned() else {
+            if frame.copy < frame.copies && !frame.lines.is_empty() {
+                frame.copy += 1;
+                frame.next = 0;
+                frame.prefix.truncate(frame.prefix_len);
+                frame.prefix.push_str(&format!("#{}", frame.copy));
+                continue;
+            }
             if let Some(done) = stack.pop() {
                 active.remove(done.name);
             }
@@ -2845,6 +3101,18 @@ fn expand_subcircuits(
         } else {
             raw_line
         };
+        let evaluated;
+        let line = if matches!(first_char, b'R' | b'C' | b'L')
+            && (!frame.locals.is_empty() || line.contains('='))
+        {
+            evaluated = passive_fields(line, scope).map_err(|message| SimError::ParseError {
+                line: *line_no,
+                message,
+            })?;
+            evaluated.as_ref().unwrap_or(line)
+        } else {
+            line
+        };
         if first_char == b'X' {
             let toks: Vec<&str> = line.split_whitespace().collect();
             let inst_name = toks[0];
@@ -2858,7 +3126,7 @@ fn expand_subcircuits(
             }
             let sub_name = rest[k - 1].to_ascii_lowercase();
             let actual_nodes = &rest[..k - 1];
-            let overrides =
+            let mut overrides =
                 parse_param_list(&rest[k..].join(" ")).map_err(|message| SimError::ParseError {
                     line: *line_no,
                     message: format!("{inst_name}: {message}"),
@@ -2890,17 +3158,46 @@ fn expand_subcircuits(
                 let mapped_actual = map_subckt_node(actual, &frame.prefix, &frame.port_map);
                 child_map.insert(formal.to_ascii_lowercase(), mapped_actual);
             }
+            if let Some((_, key, value)) =
+                change.filter(|(name, _, _)| new_prefix.eq_ignore_ascii_case(name))
+            {
+                overrides.retain(|(p, _)| !p.eq_ignore_ascii_case(key));
+                overrides.push((key.to_ascii_lowercase(), format!("{value:e}")));
+            }
+            let mut parameters = std::collections::BTreeMap::new();
+            out.instance_pins.push(crate::rf::InstancePins {
+                parameters: Default::default(),
+                multiplier: 1.,
+                name: new_prefix.clone(),
+                model: sub_name.clone(),
+                pins: sub
+                    .ports
+                    .iter()
+                    .map(|pin| child_map[&pin.to_ascii_lowercase()].clone())
+                    .collect(),
+            });
             // `.global` nodes keep their name at every level
             for g in global_nodes {
-                child_map.entry(g.clone()).or_insert_with(|| g.clone());
+                child_map
+                    .entry(g.clone())
+                    .or_insert_with(|| frame.port_map.get(g).unwrap_or(g).clone());
             }
-            let locals = instance_scope(sub, &overrides, &frame.locals, globals, funcs).map_err(
-                |message| SimError::ParseError {
-                    line: *line_no,
-                    message: format!("{inst_name} (`{sub_name}`): {message}"),
-                },
-            )?;
+            let (locals, multiplier) = instance_scope(
+                sub,
+                &overrides,
+                &frame.locals,
+                globals,
+                funcs,
+                &mut parameters,
+            )
+            .map_err(|message| SimError::ParseError {
+                line: *line_no,
+                message: format!("{inst_name} (`{sub_name}`): {message}"),
+            })?;
 
+            let pins = out.instance_pins.last_mut().unwrap();
+            pins.parameters = parameters;
+            pins.multiplier = multiplier;
             if active.contains(sub_key.as_str()) {
                 let first = stack
                     .iter()
@@ -2946,11 +3243,69 @@ fn expand_subcircuits(
             } else {
                 std::borrow::Cow::Borrowed(sub.lines.as_slice())
             };
+            // Independent copies preserve hidden state (especially a VBIC
+            // thermal node) and independent noise sources. For non-integral
+            // multiplicities or large arrays, use one representative cell:
+            // a 0 V probe fixes each terminal voltage and a CCCS mirrors the
+            // remaining (m-1)*I. All device/charge equations stay per cell.
+            let mut weight = frame.weight;
+            let copies = if multiplier.fract() == 0.0
+                && multiplier <= 64.0
+                && !weighted.contains(&new_prefix)
+            {
+                multiplier as usize
+            } else {
+                weight *= multiplier;
+                if !weight.is_finite() || weight <= 0.0 {
+                    return Err(SimError::ParseError {
+                        line: *line_no,
+                        message: "subcircuit multiplier overflow or underflow".into(),
+                    });
+                }
+                let mut terminals: Vec<_> = child_map.iter_mut().collect();
+                terminals.sort_by_key(|(name, _)| *name);
+                for (idx, (_, external)) in terminals.into_iter().enumerate() {
+                    if external == "0" {
+                        continue;
+                    }
+                    let private = format!("{new_prefix}.#pin{idx}");
+                    let probe = format!("V#sense{idx}_{new_prefix}");
+                    let cards_to_add = [
+                        format!("{probe} {external} {private} 0"),
+                        format!(
+                            "F#copy{idx}_{new_prefix} {external} 0 {probe} {:e}",
+                            multiplier - 1.0
+                        ),
+                    ];
+                    for card in cards_to_add {
+                        cards += 1;
+                        bytes = bytes.saturating_add(card.len());
+                        if cards > limits.max_expanded_cards || bytes > limits.max_expanded_bytes {
+                            return Err(expansion_limit(
+                                "subcircuit multiplier",
+                                format!("{cards} cards, {bytes} bytes"),
+                                format!(
+                                    "{} cards, {} bytes",
+                                    limits.max_expanded_cards, limits.max_expanded_bytes
+                                ),
+                                "reduce hierarchy size or raise expansion budgets",
+                            ));
+                        }
+                        out.lines.push((*line_no, card));
+                    }
+                    *external = private;
+                }
+                1
+            };
             stack.push(ExpandFrame {
                 name: sub_key.as_str(),
                 lines: child_lines,
                 models: &sub.models,
                 next: 0,
+                copies,
+                copy: 1,
+                prefix_len: new_prefix.len(),
+                weight,
                 prefix: new_prefix,
                 port_map: child_map,
                 locals,
@@ -2993,6 +3348,11 @@ fn expand_subcircuits(
                     format!("{} bytes (max_expanded_bytes)", limits.max_expanded_bytes),
                     "flattened instance names grow with the nesting depth; reduce depth or raise --max-expanded-mib",
                 ));
+            }
+            if frame.weight != 1.0 && first_char != b'.' {
+                if let Some(name) = text.split_whitespace().next() {
+                    out.parallel_weights.insert(name.to_string(), frame.weight);
+                }
             }
             out.lines.push((*line_no, text));
         }
@@ -3094,7 +3454,8 @@ fn specialize_model(
 fn is_verbatim_card(line: &str) -> bool {
     let lower = line.trim_start().to_ascii_lowercase();
     [
-        ".include", ".inc", ".lib", ".title", ".save", ".print", ".plot", ".probe", ".control",
+        ".meas", ".include", ".inc", ".lib", ".title", ".save", ".print", ".plot", ".probe",
+        ".control",
     ]
     .iter()
     .any(|kw| lower.starts_with(kw))
@@ -3109,18 +3470,20 @@ fn instance_scope(
     outer: &FxHashMap<String, f64>,
     globals: &FxHashMap<String, f64>,
     funcs: &FxHashMap<String, crate::expr::FuncDef>,
-) -> Result<FxHashMap<String, f64>, String> {
+    parameters: &mut std::collections::BTreeMap<String, f64>,
+) -> Result<(FxHashMap<String, f64>, f64), String> {
     let mut defaults = sub.params.clone();
     for (_, line) in &sub.lines {
-        if line
-            .get(..6)
-            .is_some_and(|s| s.eq_ignore_ascii_case(".param"))
+        if let Some(key) = line
+            .split_whitespace()
+            .next()
+            .filter(|key| key.eq_ignore_ascii_case(".param") || key.eq_ignore_ascii_case(".params"))
         {
-            defaults.extend(crate::expr::split_assignments(&line[6..])?);
+            defaults.extend(crate::expr::split_assignments(&line[key.len()..])?);
         }
     }
     if defaults.is_empty() && overrides.is_empty() {
-        return Ok(outer.clone());
+        return Ok((outer.clone(), 1.0));
     }
     let mut table = outer.clone();
     let outer_scope = crate::expr::Scope {
@@ -3129,25 +3492,40 @@ fn instance_scope(
         funcs,
     };
     let mut given: FxHashSet<&str> = FxHashSet::default();
+    let mut multiplier = 1.0;
     for (name, expr) in overrides {
         if !defaults.iter().any(|(p, _)| p == name) {
+            // An explicitly declared m remains an ordinary user parameter.
+            if name == "m" {
+                multiplier = crate::expr::eval(expr, outer_scope)?;
+                if multiplier <= 0.0 || !multiplier.is_finite() {
+                    return Err("m must be finite and positive".into());
+                }
+                continue;
+            }
             return Err(format!("`{name}` is not a parameter of the subcircuit"));
         }
         let v = crate::expr::eval(expr, outer_scope).map_err(|e| format!("{name}={expr}: {e}"))?;
         table.insert(name.clone(), v);
         given.insert(name.as_str());
     }
+    for (p, _) in &defaults {
+        parameters.insert(p.clone(), 0.);
+    }
     defaults.retain(|(p, _)| !given.contains(p.as_str()));
     let failed = crate::expr::resolve_params_in(&defaults, &mut table, Some(globals), funcs);
     if let Some((name, reason)) = failed.first() {
         return Err(format!("parameter `{name}`: {reason}"));
     }
-    Ok(table)
+    for (p, value) in parameters {
+        *value = table[p];
+    }
+    Ok((table, multiplier))
 }
 
 fn map_subckt_node(raw: &str, prefix: &str, port_map: &FxHashMap<String, String>) -> String {
     let key = raw.to_ascii_lowercase();
-    if key == "0" || key == "gnd" {
+    if key == "0" || (key == "gnd" && !port_map.contains_key(&key)) {
         return "0".to_string();
     }
     if let Some(mapped) = port_map.get(&key) {
@@ -3402,6 +3780,11 @@ fn parse_model_card(
         if let Some(&v) = kv.get("tt") {
             model.tt = v;
         }
+        model.jsw = kv.get("jsw").copied().unwrap_or_default();
+        model.ns = kv.get("ns").copied();
+        model.cjp = kv.get("cjp").copied().unwrap_or_default();
+        model.php = kv.get("php").copied();
+        model.mjsw = kv.get("mjsw").copied();
         model.eg = kv.get("eg").copied();
         model.xti = kv.get("xti").copied();
         model.tnom = kv.get("tnom").copied();
@@ -3772,6 +4155,12 @@ fn parse_model_card(
         netlist.capacitor_models.insert(
             mname,
             CapacitorModel {
+                tc1: g("tc1", 0.0),
+                tc2: g("tc2", 0.0),
+                tnom: kv
+                    .get("tnom")
+                    .map(|&v| check_temperature(v, "capacitor tnom", line_no))
+                    .transpose()?,
                 cj: g("cj", 0.0),
                 cjsw: g("cjsw", 0.0),
                 narrow: g("narrow", 0.0),
@@ -4043,21 +4432,86 @@ const SOURCE_FUNCS: [&str; 9] = [
     "pulse", "sin", "exp", "pwl", "sffm", "am", "trnoise", "trrandom", "external",
 ];
 
+/// Parse the full impedance token. Ordinary SPICE numbers permit trailing
+/// unit text, which would otherwise silently consume the imaginary part.
+pub(crate) fn port_z0(raw: &str, params: &FxHashMap<String, f64>) -> Option<Complex64> {
+    let part = |raw: &str| {
+        if let Some(&v) = params.get(raw) {
+            return Some(v);
+        }
+        let end = number_prefix_len(raw.as_bytes());
+        if !matches!(
+            &raw[end..],
+            "" | "a" | "f" | "p" | "n" | "u" | "m" | "mil" | "k" | "meg" | "x" | "g" | "t"
+        ) {
+            return None;
+        }
+        parse_spice_number(raw, params)
+    };
+    let (r, x) = if let Some(pair) = raw.strip_prefix('(') {
+        let (r, x) = pair.strip_suffix(')')?.split_once(',')?;
+        (part(r.trim())?, part(x.trim())?)
+    } else if let Some((i, sign)) = raw
+        .char_indices()
+        .skip(1)
+        .find(|&(i, c)| matches!(c, '+' | '-') && raw.as_bytes()[i - 1] != b'e')
+    {
+        let x = &raw[i + 1..];
+        let magnitude = x.strip_prefix('j').or_else(|| x.strip_suffix('j'))?;
+        if magnitude.starts_with(['+', '-']) {
+            return None;
+        }
+        (
+            part(&raw[..i])?,
+            part(magnitude)? * if sign == '-' { -1.0 } else { 1.0 },
+        )
+    } else {
+        (part(raw)?, 0.0)
+    };
+    (r >= 0.0 && r.is_finite() && x.is_finite()).then(|| Complex64::new(r, x))
+}
+
 /// Splits a source specification into tokens: blanks, commas and parentheses separate (each parenthesis is a
 /// token of its own) and `name = value` is glued back into `name=value`.
 fn source_tokens(spec: &str) -> Vec<String> {
     let spaced = spec
         .replace('(', " ( ")
         .replace(')', " ) ")
-        .replace(',', " ")
+        .replace(',', " , ")
         .replace('=', " = ");
     let raw: Vec<&str> = spaced.split_whitespace().collect();
     let mut out: Vec<String> = Vec::with_capacity(raw.len());
     let mut i = 0;
     while i < raw.len() {
+        if raw[i] == "," {
+            i += 1;
+            continue;
+        }
+        if raw[i] == "("
+            && out
+                .last()
+                .is_some_and(|p| p.eq_ignore_ascii_case("z0=") || p.eq_ignore_ascii_case("z0"))
+        {
+            let end = raw[i..]
+                .iter()
+                .position(|&x| x == ")")
+                .map_or(raw.len(), |offset| i + offset + 1);
+            let pair = raw[i..end].join(" ");
+            if let Some(field) = out.last_mut().filter(|p| p.ends_with('=')) {
+                field.push_str(&pair);
+            } else {
+                out.push(pair);
+            }
+            i = end;
+            continue;
+        }
         if raw[i] == "=" {
             if let (Some(prev), Some(next)) = (out.last_mut(), raw.get(i + 1)) {
                 prev.push('=');
+                if *next == "(" && prev.eq_ignore_ascii_case("z0=") {
+                    i += 1;
+                    continue;
+                }
                 prev.push_str(next);
                 i += 2;
                 continue;
@@ -4085,7 +4539,7 @@ fn parse_source_spec(
     f64,
     f64,
     Option<usize>,
-    f64,
+    Complex64,
     Vec<(&'static str, String)>,
 ) {
     let toks = source_tokens(spec);
@@ -4101,7 +4555,8 @@ fn parse_source_spec(
     let mut ac_mag: f64 = 0.0;
     let mut ac_phase_deg: f64 = 0.0;
     let mut portnum: Option<usize> = None;
-    let mut z0: f64 = 50.0;
+    let mut z0 = default_rf_z0();
+    let mut has_z0 = false;
     let mut func: Option<(String, Vec<f64>)> = None;
     let mut repeat: Option<f64> = None;
     let mut delay: Option<f64> = None;
@@ -4175,23 +4630,24 @@ fn parse_source_spec(
             i += 1;
             continue;
         }
-        if lower == "z0" {
-            if let Some(v) = toks.get(i + 1).and_then(|t| num(t)) {
-                if v > 0.0 && v.is_finite() {
-                    z0 = v;
-                }
-                i += 2;
+        if lower == "z0" || lower.starts_with("z0=") {
+            let raw = if let Some(value) = lower.strip_prefix("z0=") {
+                value.to_string()
             } else {
                 i += 1;
+                toks.get(i)
+                    .map_or_else(String::new, |v| v.to_ascii_lowercase())
+            };
+            match port_z0(&raw, params) {
+                Some(z) if !has_z0 && z.re>0.0 => z0 = z,
+                _ => issues.push((
+                    REFUSE,
+                    format!(
+                        "{name}: invalid or duplicate z0 '{raw}' (expected R, R±jX, R±Xj or (R,X), finite R > 0)"
+                    ),
+                )),
             }
-            continue;
-        }
-        if let Some(v) = lower.strip_prefix("z0=") {
-            if let Some(x) = num(v) {
-                if x > 0.0 && x.is_finite() {
-                    z0 = x;
-                }
-            }
+            has_z0 = true;
             i += 1;
             continue;
         }
@@ -4284,7 +4740,7 @@ fn parse_source_spec(
             }
             continue;
         }
-        if leading.is_none() && func.is_none() && explicit_dc.is_none() {
+        if !has_z0 && leading.is_none() && func.is_none() && explicit_dc.is_none() {
             if let Some(v) = num(tok) {
                 leading = Some(v);
                 i += 1;
@@ -4447,7 +4903,7 @@ fn parse_source_spec(
         | SourceWaveform::Exp { dc_val, .. }
         | SourceWaveform::Pwl { dc_val, .. }
         | SourceWaveform::Sffm { dc_val, .. } => *dc_val = dc_value,
-        SourceWaveform::Dc(_) => {}
+        SourceWaveform::Dc(_) | SourceWaveform::Rf { .. } => {}
     }
     (w, ac_mag, ac_phase_deg, portnum, z0, issues)
 }
@@ -4499,6 +4955,15 @@ fn parse_statement(
     if let Some(cmd) = first.strip_prefix('.') {
         let cmd_lower = cmd.to_ascii_lowercase();
         match cmd_lower.as_str() {
+            "hb" | "pss" | "step" | "loadpull" | "sourcepull" | "four" | "meas" | "measure" => {
+                netlist
+                    .rf
+                    .parse(line)
+                    .map_err(|message| SimError::ParseError {
+                        line: line_no,
+                        message,
+                    })?
+            }
             "op" => {
                 netlist.analyses.push(AnalysisCmd::Op);
             }
@@ -4942,7 +5407,17 @@ fn parse_statement(
             let kv = extract_key_values(&toks[tail_start..].join(" "), &netlist.params);
             // m parallel copies
             let resistance = resistance / instance_multiplier(&kv, first, line_no, sink);
-            PendingTc::record(state, LinearKind::R, netlist.resistors.len(), &kv, line_no);
+            PendingTc::record(
+                state,
+                LinearKind::R,
+                netlist.resistors.len(),
+                &kv,
+                None,
+                line_no,
+            );
+            if let Some(&m) = kv.get("m").filter(|&&m| m > 0.) {
+                netlist.folded_m.insert(first.to_string(), m);
+            }
             netlist.resistors.push(ResistorInstance {
                 name: first.to_string(),
                 n_pos,
@@ -4980,9 +5455,9 @@ fn parse_statement(
                 .capacitor_models
                 .get(&toks[3].to_ascii_lowercase())
                 .cloned();
-            let capacitance = if let Some(cm) = model {
+            let capacitance = if let Some(cm) = &model {
                 let kv = extract_key_values(&toks[4..].join(" "), &netlist.params);
-                semiconductor_capacitance(first, &cm, &kv, line_no)?
+                semiconductor_capacitance(first, cm, &kv, line_no)?
             } else {
                 let c = parse_spice_number(val_str, &netlist.params).ok_or_else(|| {
                     SimError::ParseError {
@@ -5003,12 +5478,27 @@ fn parse_statement(
                 sink,
             );
             let kv = extract_key_values(line, &netlist.params);
-            let capacitance = capacitance * instance_multiplier(&kv, first, line_no, sink);
-            PendingTc::record(state, LinearKind::C, netlist.capacitors.len(), &kv, line_no);
+            let capacitance = capacitance
+                * kv.get("scale").copied().unwrap_or(1.0)
+                * instance_multiplier(&kv, first, line_no, sink);
+            PendingTc::record(
+                state,
+                LinearKind::C,
+                netlist.capacitors.len(),
+                &kv,
+                model.as_ref(),
+                line_no,
+            );
             if let Some(ic) = kv.get("ic") {
                 state
                     .pending_elem_ic
                     .push((line_no, format!("{first}: ic={ic}")));
+            }
+            if let Some(&m) = kv.get("m").filter(|&&m| m > 0.) {
+                netlist.folded_m.insert(first.to_string(), m);
+            }
+            if let Some(&scale) = kv.get("scale") {
+                netlist.capacitor_scale.insert(first.to_string(), scale);
             }
             netlist.capacitors.push(CapacitorInstance {
                 name: first.to_string(),
@@ -5063,11 +5553,21 @@ fn parse_statement(
             let kv = extract_key_values(line, &netlist.params);
             // m parallel inductors
             let inductance = inductance / instance_multiplier(&kv, first, line_no, sink);
-            PendingTc::record(state, LinearKind::L, netlist.inductors.len(), &kv, line_no);
+            PendingTc::record(
+                state,
+                LinearKind::L,
+                netlist.inductors.len(),
+                &kv,
+                None,
+                line_no,
+            );
             if let Some(ic) = kv.get("ic") {
                 state
                     .pending_elem_ic
                     .push((line_no, format!("{first}: ic={ic}")));
+            }
+            if let Some(&m) = kv.get("m").filter(|&&m| m > 0.) {
+                netlist.folded_m.insert(first.to_string(), m);
             }
             netlist.inductors.push(InductorInstance {
                 name: first.to_string(),
@@ -5345,8 +5845,30 @@ fn parse_statement(
             }
             let n_pos = netlist.intern_node(toks[1]);
             let n_neg = netlist.intern_node(toks[2]);
-            let (waveform, ac_mag, ac_phase_deg, parsed_portnum, z0, issues) =
-                parse_source_spec(first, &toks[3..].join(" "), &netlist.params, line_no, sink);
+            let (ordinary, extra) =
+                crate::rf::port_fields(&toks[3..]).map_err(|message| SimError::ParseError {
+                    line: line_no,
+                    message,
+                })?;
+            let (mut waveform, mut ac_mag, mut ac_phase_deg, parsed_portnum, z0, issues) =
+                parse_source_spec(first, &ordinary, &netlist.params, line_no, sink);
+            if !extra.is_empty() {
+                let (port, tones) =
+                    crate::rf::Port::parse(extra, z0, &netlist.params, state.deck_dir.as_deref())
+                        .map_err(|message| SimError::ParseError {
+                        line: line_no,
+                        message,
+                    })?;
+                if let Some(tone) = tones.first() {
+                    ac_mag = tone.peak;
+                    ac_phase_deg = tone.phase;
+                    waveform = SourceWaveform::Rf {
+                        dc: waveform.dc_value(),
+                        tones,
+                    };
+                }
+                netlist.rf.ports.insert(first.into(), port);
+            }
             audit_nodes(first, &toks[1..3], line_no, sink);
             for (c, msg) in issues {
                 if c == REFUSE {
@@ -5437,9 +5959,13 @@ fn parse_statement(
                 .get(4)
                 .filter(|t| !t.contains('='))
                 .and_then(|t| parse_spice_number(t, &netlist.params));
-            let area = kv.get("area").copied().or(positional_area).unwrap_or(1.0)
-                * instance_multiplier(&kv, first, line_no, sink);
+            let mult = instance_multiplier(&kv, first, line_no, sink);
+            let area = kv.get("area").copied().or(positional_area).unwrap_or(1.0) * mult;
+            if let Some(&m) = kv.get("m").filter(|&&m| m > 0.) {
+                netlist.folded_m.insert(first.to_string(), m);
+            }
             netlist.diodes.push(DiodeInstance {
+                pj: kv.get("pj").copied().unwrap_or_default() * mult,
                 name: first.to_string(),
                 n_anode,
                 n_cathode,
@@ -5633,6 +6159,9 @@ fn parse_statement(
                 .and_then(|t| parse_spice_number(t, &netlist.params));
             let area = kv.get("area").copied().or(pos_area).unwrap_or(1.0)
                 * instance_multiplier(&kv, first, line_no, sink);
+            if let Some(&m) = kv.get("m").filter(|&&m| m > 0.) {
+                netlist.folded_m.insert(first.to_string(), m);
+            }
             netlist.bjts.push(BjtInstance {
                 name: first.to_string(),
                 n_collector,

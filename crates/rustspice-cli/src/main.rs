@@ -1,8 +1,12 @@
+// SPDX-License-Identifier: Apache-2.0
 //! Command-line interface (`rustspice`) and automated `ngspice` head-to-head verification
 //! and performance benchmark runner.
 
 mod bench;
+mod measure;
 mod raw_out;
+mod rf;
+mod sweep;
 
 use std::fs;
 use std::path::PathBuf;
@@ -123,9 +127,17 @@ enum Commands {
         /// Write `.sp` S-parameter, stability, Noise Figure, and optional EM adjoint JSON output
         #[arg(long)]
         sp_json: Option<PathBuf>,
-        /// Include exact frequency-domain circuit adjoint `dS/dY_EM` in `--sp-json` output
+        #[command(flatten)]
+        rf: Box<rf::Options>,
+        /// Include complex dS/dY and real metric sensitivities in --sp-json
         #[arg(long)]
         sp_adjoint: bool,
+        /// Allow DC-only Touchstone Y blocks in transient analysis (warns).
+        #[arg(long)]
+        allow_dc_only_snp: bool,
+        /// One-based differential port pairs for mixed-mode .sp JSON (e.g. 1:2,3:4).
+        #[arg(long,value_delimiter=',',value_parser=parse_diff_pair)]
+        diff_pairs: Vec<(usize, usize)>,
         /// `.tran`: also write every accepted internal step between two `k * tstep` rows (as ngspice does without
         /// `.options interp`), so that edges shorter than `tstep` are resolved
         #[arg(long)]
@@ -235,6 +247,12 @@ fn resolve_run_backend(
     }
 }
 
+fn parse_diff_pair(raw: &str) -> Result<(usize, usize), String> {
+    let bad = || format!("invalid pair '{raw}', expected positive port indices p:n");
+    let (a, b) = raw.split_once(':').ok_or_else(bad)?;
+    Ok((a.parse().map_err(|_| bad())?, b.parse().map_err(|_| bad())?))
+}
+
 fn main() -> std::process::ExitCode {
     let cli = Cli::parse();
     let format = cli.format;
@@ -279,7 +297,10 @@ fn run_cli(cli: Cli) -> Result<std::process::ExitCode, Box<dyn std::error::Error
             raw,
             stats,
             sp_json,
+            rf,
             sp_adjoint,
+            allow_dc_only_snp,
+            diff_pairs,
             internal_points,
             strict,
             max_points,
@@ -322,7 +343,10 @@ fn run_cli(cli: Cli) -> Result<std::process::ExitCode, Box<dyn std::error::Error
                 raw.as_deref(),
                 stats.as_deref(),
                 sp_json.as_deref(),
+                &rf,
                 sp_adjoint,
+                allow_dc_only_snp,
+                &diff_pairs,
                 internal_points,
                 strict,
                 emit_json,
@@ -885,6 +909,16 @@ struct RunStats {
     points: Option<u64>,
     status: Option<String>,
     analyses: Vec<AnalysisStat>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    diagnostics: Vec<Diagnostic>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    soa_violations: Vec<rustspice_core::watchdog::Violation>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    max_dt_k: Option<f64>,
+    #[serde(skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    measurements: std::collections::BTreeMap<String, f64>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    fourier: Vec<serde_json::Value>,
 }
 
 /// Prints every reader diagnostic on stderr (`warning[code]: line N: ...`) and returns the number of warnings.
@@ -918,7 +952,10 @@ fn run_deck(
     raw: Option<&std::path::Path>,
     stats_path: Option<&std::path::Path>,
     sp_json: Option<&std::path::Path>,
+    rf: &rf::Options,
     sp_adjoint: bool,
+    allow_dc_only_snp: bool,
+    diff_pairs: &[(usize, usize)],
     internal_points: bool,
     strict: bool,
     emit_json: bool,
@@ -937,7 +974,10 @@ fn run_deck(
         osdi_time_invariant,
         raw,
         sp_json,
+        rf,
         sp_adjoint,
+        allow_dc_only_snp,
+        diff_pairs,
         &mut stats,
         internal_points,
         strict,
@@ -980,7 +1020,10 @@ fn run_deck_inner(
     osdi_time_invariant: bool,
     raw: Option<&std::path::Path>,
     sp_json: Option<&std::path::Path>,
+    rf: &rf::Options,
     sp_adjoint: bool,
+    allow_dc_only_snp: bool,
+    diff_pairs: &[(usize, usize)],
     stats: &mut RunStats,
     internal_points: bool,
     strict: bool,
@@ -1011,6 +1054,7 @@ fn run_deck_inner(
     let t1 = Instant::now();
     let mut sim = Simulator::from_netlist(parsed, backend_arc)?;
     sim.set_limits(*limits);
+    sim.transient_solver.options.allow_dc_only_snp = allow_dc_only_snp;
     sim.transient_solver.options.internal_points = internal_points;
     let compile_us = t1.elapsed().as_secs_f64() * 1e6;
     stats.compile_us = Some(compile_us);
@@ -1029,15 +1073,52 @@ fn run_deck_inner(
     let (labels, cols) = mna_labels(&sim);
     let mut raw_out = raw.map(raw_out::RawOut::new);
     let title = sim.netlist.title.clone();
-    let analyses = sim.netlist.analyses.clone();
+    let rules = rf.rules()?;
+    let sweeping = sim.netlist.rf.pull.is_some() || !sim.netlist.rf.steps.is_empty();
+    if rf.sweep_json.is_some() && !sweeping {
+        return Err("--sweep-json requires .step, .loadpull or .sourcepull".into());
+    }
+    let analyses = if sweeping {
+        Vec::new()
+    } else {
+        sim.netlist.analyses.clone()
+    };
     let mut total_us = 0.0;
     let mut total_pts = 0u64;
     let mut kinds: Vec<&'static str> = Vec::new();
+    if sweeping {
+        let start = Instant::now();
+        total_pts = sweep::Sweep {
+            path: netlist,
+            osdi,
+            limits,
+            options: rf,
+            soa: rules.as_ref(),
+            strict,
+        }
+        .run(&sim, stats, suppress_stdout)?;
+        total_us = start.elapsed().as_secs_f64() * 1e6;
+        kinds.push("sweep");
+        stats.analyses.push(AnalysisStat {
+            analysis: "sweep",
+            analysis_us: Some(total_us),
+            points: Some(total_pts),
+        });
+    }
     for cmd in analyses {
         match cmd {
             AnalysisCmd::Op => {
                 let t_run = Instant::now();
                 let res = sim.run_dc_op()?;
+                if let Some(limits) = rules.as_ref() {
+                    rf::inspect(
+                        &sim,
+                        limits,
+                        stats,
+                        std::slice::from_ref(&res.solution),
+                        &[0.],
+                    )?;
+                }
                 let run_us = t_run.elapsed().as_secs_f64() * 1e6;
                 if !suppress_stdout {
                     println!(
@@ -1082,6 +1163,14 @@ fn run_deck_inner(
                     step,
                 };
                 let res = sim.run_dc_analysis(&inner, outer.as_ref())?;
+                measure::real(
+                    &sim,
+                    stats,
+                    suppress_stdout,
+                    "dc",
+                    &res.sweep_values,
+                    &res.solutions,
+                )?;
                 let run_us = t_run.elapsed().as_secs_f64() * 1e6;
                 if !suppress_stdout {
                     println!(
@@ -1153,21 +1242,64 @@ fn run_deck_inner(
                 };
                 // the rows go straight into the rawfile (or nowhere): the waveform is never held in memory
                 let t_run = Instant::now();
-                let (res, write_us) = match raw_out.as_mut() {
-                    Some(out) => {
-                        let mut vars = vec![bench::rawfile::Var {
-                            name: "time".to_string(),
-                            kind: "time".to_string(),
-                        }];
-                        vars.extend(raw_vars(&labels));
-                        let w0 = out.write_us();
-                        let mut sink = out.tran_sink(&title, &vars, &cols);
-                        let res = sim.run_transient_spec_into(&spec, &mut sink)?;
-                        sink.finish()?;
-                        (res, out.write_us() - w0)
+                let (res, write_us) = if rules.is_some()
+                    || !sim.netlist.rf.four.is_empty()
+                    || !sim.netlist.rf.meas.is_empty()
+                {
+                    let recorded = sim.run_transient_spec(&spec)?;
+                    measure::real(
+                        &sim,
+                        stats,
+                        suppress_stdout,
+                        "tran",
+                        &recorded.time_points,
+                        &recorded.waveforms,
+                    )?;
+                    if let Some(limits) = rules.as_ref() {
+                        rf::inspect(
+                            &sim,
+                            limits,
+                            stats,
+                            &recorded.waveforms,
+                            &recorded.time_points,
+                        )?;
                     }
-                    None => (sim.run_transient_spec_into(&spec, &mut DiscardRows)?, 0.0),
+                    let mut write_us = 0.;
+                    if let Some(out) = raw_out.as_mut() {
+                        let w0 = out.write_us();
+                        rf::waveform(&sim, out, &recorded.time_points, &recorded.waveforms);
+                        write_us = out.write_us() - w0;
+                    }
+                    (
+                        rustspice_solver::TranStats {
+                            rows: recorded.time_points.len(),
+                            total_nr_iterations: recorded.total_nr_iterations,
+                            lu_factorizations: recorded.lu_factorizations,
+                            accepted_steps: recorded.accepted_steps,
+                            rejected_steps: recorded.rejected_steps,
+                        },
+                        write_us,
+                    )
+                } else {
+                    match raw_out.as_mut() {
+                        Some(out) => {
+                            let mut vars = vec![bench::rawfile::Var {
+                                name: "time".to_string(),
+                                kind: "time".to_string(),
+                            }];
+                            vars.extend(raw_vars(&labels));
+                            let w0 = out.write_us();
+                            let mut sink = out.tran_sink(&title, &vars, &cols);
+                            let res = sim.run_transient_spec_into(&spec, &mut sink)?;
+                            sink.finish()?;
+                            (res, out.write_us() - w0)
+                        }
+                        None => (sim.run_transient_spec_into(&spec, &mut DiscardRows)?, 0.0),
+                    }
                 };
+                stats
+                    .diagnostics
+                    .extend_from_slice(&sim.transient_solver.diagnostics);
                 // the encoding and writing of the rows is booked as `write_us`, as when the rawfile was written last
                 let run_us = (t_run.elapsed().as_secs_f64() * 1e6 - write_us).max(0.0);
                 if !suppress_stdout {
@@ -1200,6 +1332,7 @@ fn run_deck_inner(
             } => {
                 let t_run = Instant::now();
                 let res = sim.run_ac(sweep, points, fstart, fstop)?;
+                measure::ac(&sim, stats, suppress_stdout, &res)?;
                 let run_us = t_run.elapsed().as_secs_f64() * 1e6;
                 if !suppress_stdout {
                     println!(
@@ -1321,7 +1454,13 @@ fn run_deck_inner(
                 donoise,
             } => {
                 let t_run = Instant::now();
-                let res = sim.run_sp(sweep, points, fstart, fstop, donoise, sp_adjoint)?;
+                let mut res = if sp_adjoint {
+                    sim.run_sp_adjoint(sweep, points, fstart, fstop, donoise, &rf.adjoint_params)?
+                } else {
+                    sim.run_sp(sweep, points, fstart, fstop, donoise, false)?
+                };
+                res.set_diff_pairs(diff_pairs)?;
+                measure::sp(&sim, stats, suppress_stdout, &res)?;
                 let run_us = t_run.elapsed().as_secs_f64() * 1e6;
                 if !suppress_stdout {
                     let nf_str = if let (Some(&nf0), Some(&nfm0)) =
@@ -1355,6 +1494,87 @@ fn run_deck_inner(
             }
         }
     }
+    let need_hb_adjoint = rf.hb_adjoint
+        || rf.hb_adjoint_json.is_some()
+        || !rf.hb_adjoint_metrics.is_empty()
+        || !rf.hb_adjoint_peak.is_empty();
+    for kind in ["hb", "pss"] {
+        let start = Instant::now();
+        if sweeping
+            && !need_hb_adjoint
+            && raw_out.is_none()
+            && rf.hb_json.is_none()
+            && rf.pss_json.is_none()
+        {
+            break;
+        }
+        let (mut data, path) = if kind == "hb" {
+            let Some(spec) = sim.netlist.rf.hb.clone() else {
+                if rf.hb_json.is_some() || need_hb_adjoint {
+                    return Err("--hb-json requires .hb".into());
+                }
+                continue;
+            };
+            (
+                if need_hb_adjoint {
+                    let opts = rustspice_solver::hb::adjoint::AdjointOptions {
+                        params: rf.adjoint_params.clone(),
+                        metrics: rf.hb_adjoint_metrics.clone(),
+                        peaks: rf.hb_adjoint_peak.clone(),
+                        timing: rf.adjoint_timing,
+                    };
+                    let mut data = sim.run_hb_adjoint(&spec, None, rf.hb_gmres_threshold, &opts)?;
+                    rf::write(rf.hb_adjoint_json.as_ref(), &data.adjoint)?;
+                    if !rf.hb_adjoint && rf.hb_adjoint_json.is_some() {
+                        data.adjoint = None;
+                    }
+                    data
+                } else {
+                    sim.run_hb(&spec, None, rf.hb_gmres_threshold)?
+                },
+                rf.hb_json.as_ref(),
+            )
+        } else {
+            let Some(spec) = sim.netlist.rf.pss.clone() else {
+                if rf.pss_json.is_some() {
+                    return Err("--pss-json requires .pss".into());
+                }
+                continue;
+            };
+            (sim.run_pss(&spec)?, rf.pss_json.as_ref())
+        };
+        let us = start.elapsed().as_secs_f64() * 1e6;
+        let points = data.harmonics.len() as u64;
+        total_pts += points;
+        total_us += us;
+        kinds.push(kind);
+        stats.analyses.push(AnalysisStat {
+            analysis: kind,
+            analysis_us: Some(us),
+            points: Some(points),
+        });
+        rf::check_spectrum(&sim, &mut data, rules.as_ref(), stats)?;
+        measure::spectrum(&sim, stats, suppress_stdout, kind, &data)?;
+        rf::write(path, &data)?;
+        rf::report(&data, suppress_stdout)?;
+        if data.tones_hz.len() == 1 {
+            if let Some(out) = raw_out.as_mut() {
+                rf::waveform(&sim, out, &data.times, &data.samples);
+            }
+        }
+    }
+    for v in stats.soa_violations.iter().take(32) {
+        eprintln!(
+            "SOA {} {} {} {:.6} {} exceeds {}",
+            v.severity, v.device, v.rule, v.measured, v.unit, v.limit
+        );
+    }
+    if stats.soa_violations.len() > 32 {
+        eprintln!(
+            "SOA: {} additional violations in stats",
+            stats.soa_violations.len() - 32
+        );
+    }
     if let Some(from) = sim.linear_solver.demoted_from {
         // The unrolled LU's frozen pivot order became unstable and the pivoting tier took over.
         stats.solver_kind = Some(format!("{:?}>{:?}", from, sim.linear_solver.kind));
@@ -1378,6 +1598,9 @@ fn run_deck_inner(
                 }))
             }
         }
+    }
+    if rf.strict_soa && stats.soa_violations.iter().any(|v| v.severity == "error") {
+        return Err("error-level SOA violation (--strict-soa)".into());
     }
     Ok(())
 }

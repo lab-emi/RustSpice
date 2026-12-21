@@ -397,6 +397,38 @@ impl Simulator {
         )
     }
 
+    /// Small-signal scalar adjoints with total circuit parameter derivatives.
+    pub fn run_sp_adjoint(
+        &mut self,
+        sweep: AcSweepType,
+        points: usize,
+        fstart: f64,
+        fstop: f64,
+        donoise: bool,
+        specs: &[String],
+    ) -> SimResult<SpResult> {
+        let params = self.rf_parameters(specs)?;
+        let temp = self
+            .netlist
+            .temp
+            .unwrap_or(rustspice_core::temperature::DEFAULT_TEMP_C)
+            + rustspice_core::temperature::KELVIN;
+        crate::ac::solve_sp_metrics(
+            &mut self.topology,
+            self.backend.as_ref(),
+            &mut self.linear_solver,
+            &mut self.nonlinear_solver,
+            sweep,
+            points,
+            fstart,
+            fstop,
+            donoise,
+            true,
+            temp,
+            Some((&self.netlist, &params)),
+        )
+    }
+
     /// Computes Discrete Adjoint gradients $\frac{\mathrm{d}V(\text{node})}{\mathrm{d}\theta}$
     /// at the DC Operating Point.
     pub fn run_dc_adjoint(

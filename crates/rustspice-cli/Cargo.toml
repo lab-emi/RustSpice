@@ -13,6 +13,7 @@ name = "rustspice"
 path = "src/main.rs"
 
 [dependencies]
+num-complex.workspace = true
 clap.workspace = true
 faer.workspace = true
 rayon.workspace = true
