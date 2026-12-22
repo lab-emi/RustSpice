@@ -36,7 +36,8 @@ mod kernels {
         };
         // SAFETY: the host sizes `work` as `workspace_slots(pu) * corners` words and `out` as `2 * corners`; each
         // thread touches only its own column.
-        let (st, it) = unsafe { batch_newton::solve_corner(pu, pf, params, corners as usize, c, w) };
+        let (st, it) =
+            unsafe { batch_newton::solve_corner(pu, pf, params, corners as usize, c, w) };
         unsafe {
             *out.add(2 * c) = st;
             *out.add(2 * c + 1) = it;
