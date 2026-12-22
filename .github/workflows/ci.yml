@@ -58,4 +58,11 @@ jobs:
           CARGO_PROFILE_RELEASE_DEBUG: "0"
           CARGO_PROFILE_RELEASE_OPT_LEVEL: "0"
         run: cargo run --locked --release --bin rustspice -- run --help
-      - run: cargo test --workspace --locked --no-fail-fast
+      - name: Run portable tests and report the two-model integration prerequisite
+        run: |
+          if test -f ../.work/osdi/psp103.osdi && test -f ../.work/osdi/psp103_nqs.osdi; then
+            cargo test --workspace --locked --no-fail-fast
+          else
+            echo "::notice::Skipping only session_osdi_psp103_tentative_step_rollback_matches_direct_integration. Both external PSP103 OSDI libraries are required."
+            cargo test --workspace --locked --no-fail-fast -- --skip session_osdi_psp103_tentative_step_rollback_matches_direct_integration
+          fi

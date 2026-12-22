@@ -1597,8 +1597,9 @@ mod tests {
             mine.hwm_kib.unwrap() >= 300 * 1024,
             "test setup: parent HWM {mine:?}"
         );
-        let mut c = Command::new("sh");
-        c.args(["-c", "sleep 0.3"]);
+        // Shells may fork instead of exec, turning this into a process-tree test.
+        let mut c = Command::new("sleep");
+        c.arg("0.3");
         let r = run_guarded(&mut c, &limits(20)).unwrap();
         assert_eq!(r.exit, Exit::Code(0));
         let kib = r.max_rss_kib.expect("a 300 ms child is polled many times");
