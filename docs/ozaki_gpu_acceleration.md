@@ -14,7 +14,7 @@ Ozaki Scheme II emulates exact IEEE-754 FP64 matrix multiplication $C = A B$ via
 4. **Epilogue**: Reduce $W^{(\ell)} \bmod m_\ell$ (summing across inner-dimension slabs $K_t$ when $K > K_{\max}$).
 5. **Exact CRT Reconstruct**: Reconstruct the balanced signed integer $X_{ij} \in (-M/2, M/2]$ and apply exact power-of-two unscaling $2^{e_i^A + e_j^B - 2(52+d)}$.
 
-### Certified Schemes Implemented in `rustspice-backend-metal::ozaki`
+### Numerical Schemes Implemented in `rustspice-backend-metal::ozaki`
 
 | Scheme | Target Hardware / Format | Moduli $L$ | GEMMs $Q$ | $\log_2(M)$ | $K_{\max}$ (single slab) | Notes |
 | --- | --- | ---: | ---: | ---: | ---: | --- |

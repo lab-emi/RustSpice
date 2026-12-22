@@ -29,7 +29,7 @@ use rustspice_solver::{DiscardRows, ParameterGradSpec, Simulator, TranSpec};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 enum DeviceArg {
-    /// Pure-Rust CPU execution (default across the RustEDA suite).
+    /// Use the CPU.
     Cpu,
     /// Require GPU acceleration (Apple Metal or NVIDIA CUDA).
     Gpu,

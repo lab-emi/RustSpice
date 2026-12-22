@@ -52,7 +52,7 @@ Out of **69 timed cases** (2 decks have `timing=no`), RustSpice is **faster end-
 
 ### Closure of the 2D Nonlinear `FaerSupernodal` Bottleneck (`CircuitSparseLu` vs `ngspice-47` KLU)
 
-Replacing repeated `FaerSupernodal` numeric factorizations on 2D nonlinear matrices with our clean-room KLU-class **`CircuitSparseLu`** tier (Kuhn/MC21 maximum transversal + Tarjan BTF + per-block AMD + left-looking Gilbert-Peierls LU + zero-allocation pivot-reusing `refactor_block`) eliminated every `faer-nonlinear-slow` gap — turning previously `0.16×` and `>90 s`–`166 s` timeouts into **1.47×–2.82× wins over `ngspice-47` KLU** with lower peak memory:
+Replacing repeated `FaerSupernodal` numeric factorizations on 2D nonlinear matrices with our KLU-class **`CircuitSparseLu`** tier (Kuhn/MC21 maximum transversal + Tarjan BTF + per-block AMD + left-looking Gilbert-Peierls LU + zero-allocation pivot-reusing `refactor_block`) eliminated every `faer-nonlinear-slow` gap — turning previously `0.16×` and `>90 s`–`166 s` timeouts into **1.47×–2.82× wins over `ngspice-47` KLU** with lower peak memory:
 
 | Nonlinear 2D Circuit & Scale | Unknowns (Devices) | Old RustSpice (`FaerSupernodal`) | **New RustSpice (`CircuitKlu`)** | **`ngspice-47` KLU** | **New Speedup (e2e / solve)** | Peak RSS (RS / KLU) |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |

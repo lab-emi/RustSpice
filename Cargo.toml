@@ -23,16 +23,16 @@ authors = ["RustEDA Contributors"]
 repository = "https://github.com/lab-emi/RustSpice"
 
 [workspace.dependencies]
-rustspice-core = { path = "crates/rustspice-core" }
-rustspice-ir = { path = "crates/rustspice-ir" }
-rustspice-macros = { path = "crates/rustspice-macros" }
-rustspice-solver = { path = "crates/rustspice-solver" }
-rustspice-backend-cpu = { path = "crates/rustspice-backend-cpu" }
-rustspice-backend-metal = { path = "crates/rustspice-backend-metal" }
-rustspice-backend-cuda-tile = { path = "crates/rustspice-backend-cuda-tile" }
-rustspice-backend-cuda-simt = { path = "crates/rustspice-backend-cuda-simt" }
-rustspice-backend-wasm = { path = "crates/rustspice-backend-wasm" }
-rusteda-compute = { git = "https://github.com/lab-emi/RustEDA-Common.git", rev = "9ec6d02b3e89e9ff059f77204241bd647f704902", features = ["metal"] }
+rustspice-core = { version = "=0.1.0", path = "crates/rustspice-core" }
+rustspice-ir = { version = "=0.1.0", path = "crates/rustspice-ir" }
+rustspice-macros = { version = "=0.1.0", path = "crates/rustspice-macros" }
+rustspice-solver = { version = "=0.1.0", path = "crates/rustspice-solver" }
+rustspice-backend-cpu = { version = "=0.1.0", path = "crates/rustspice-backend-cpu" }
+rustspice-backend-metal = { version = "=0.1.0", path = "crates/rustspice-backend-metal" }
+rustspice-backend-cuda-tile = { version = "=0.1.0", path = "crates/rustspice-backend-cuda-tile" }
+rustspice-backend-cuda-simt = { version = "=0.1.0", path = "crates/rustspice-backend-cuda-simt" }
+rustspice-backend-wasm = { version = "=0.1.0", path = "crates/rustspice-backend-wasm" }
+rusteda-compute = { git = "https://github.com/lab-emi/RustEDA-Common.git", rev = "c984e26d40d5d1454f9704842bc3f93453384760", features = ["metal"] }
 
 thiserror = "2.0"
 serde = { version = "1.0", features = ["derive"] }

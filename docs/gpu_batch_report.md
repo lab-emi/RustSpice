@@ -1,6 +1,6 @@
 # Batched DC operating points: CPU vs Apple Metal DF64 & NVIDIA CUDA
 
-Updated **2026-12-22**. This page documents `rustspice bench-batch`, which times batched DC operating points across the CPU solver batch API (`Simulator::run_batch_dc_op`), the batch kernel's pure-Rust `rayon` build (`cpu_ref`), the **Apple Silicon Metal DF64 batched Newton solver** (`rustspice-backend-metal::batch_metal`), and the optional NVIDIA `cuda-oxide` FP64 PTX kernel. For single-circuit differential benchmarks against `ngspice-47`, see [Benchmark report](benchmark_report.md); for our ETH Zurich Ozaki-II FP64 emulation study, see [Ozaki-II FP64 GPU Acceleration](ozaki_gpu_acceleration.md).
+Updated **2026-12-22**. This page documents `rustspice bench-batch`, which times batched DC operating points across the CPU solver batch API (`Simulator::run_batch_dc_op`), the batch kernel's Rust `rayon` build (`cpu_ref`), the **Apple Silicon Metal DF64 batched Newton solver** (`rustspice-backend-metal::batch_metal`), and the optional NVIDIA `cuda-oxide` FP64 PTX kernel. For single-circuit differential benchmarks against `ngspice-47`, see [Benchmark report](benchmark_report.md); for our ETH Zurich Ozaki-II FP64 emulation study, see [Ozaki-II FP64 GPU Acceleration](ozaki_gpu_acceleration.md).
 
 ## Workloads
 

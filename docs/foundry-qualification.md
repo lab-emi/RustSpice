@@ -1,4 +1,6 @@
-# Live foundry qualification
+# Compact-model comparison
+
+The historical compact-model comparison with ngspice included a 0.089% deviation. Compare against the declared numerical tolerance. Repeatability within one backend and agreement between simulators are separate tests.
 
 The G18 integration test runs the same transistor-level decks through RustSpice and the KLU build of ngspice-47. It covers the typical corners of IHP SG13G2 at 1.2 V, SKY130A at 1.8 V, and GF180MCU D at 3.3 V. Each set includes a DC I–V and inverter transfer sweep, a loaded inverter, a 21-stage inverter chain, 5- and 11-stage ring oscillators, and 6T SRAM read, write, and hold cycles. The 64-bit SRAM fixture includes transistor precharge and write drivers.
 

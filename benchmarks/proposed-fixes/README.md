@@ -1,6 +1,6 @@
 # Root-cause fix proposals (integrated 2026-10-28)
 
-These patches were written by root-cause analysts while the benchmark suite was being reviewed, and have now been merged and reconciled into the `RustSpice` sources (`rustspice-core`, `rustspice-ir`, `rustspice-backend-cpu`, `rustspice-backend-metal`, `rustspice-solver`, and `rustspice-cli`). The individual `.patch` files are preserved here as historical root-cause write-ups and provenance against the pre-fix tree. All of them were produced under the clean-room rule: ngspice was run as a black box and its source was never read.
+These patches were written by root-cause analysts while the benchmark suite was being reviewed, and have now been merged and reconciled into the `RustSpice` sources (`rustspice-core`, `rustspice-ir`, `rustspice-backend-cpu`, `rustspice-backend-metal`, `rustspice-solver`, and `rustspice-cli`). The individual `.patch` files are preserved here as historical root-cause write-ups and provenance against the pre-fix tree. All of them were produced using the following boundary. ngspice was run as a black box and its source was never read.
 
 
 ## Integration status (2026-10-28)
