@@ -490,8 +490,7 @@ fn run_bench_ozaki(
     verbose: bool,
 ) -> Result<(), Box<dyn std::error::Error>> {
     use rustspice_backend_metal::ozaki::{
-        ldexp_f64, ozaki_dgemm_cpu, ozaki_zgemm_3m_with, rel_frobenius_err, ruiz_equilibrate,
-        OzakiScheme,
+        ldexp_f64, ozaki_dgemm_cpu, rel_frobenius_err, ruiz_equilibrate, OzakiScheme,
     };
 
     let make_mat = |rows: usize, cols: usize, seed: u64, row_exp: bool| -> Vec<f64> {
@@ -567,11 +566,16 @@ fn run_bench_ozaki(
         println!();
     }
 
-    let mut json_rows: Vec<serde_json::Value> = Vec::new();
-    let mut hw_name = String::from("CPU");
-
+    #[cfg(not(target_os = "macos"))]
+    let (json_rows, hw_name) = {
+        let _ = (threads, verbose);
+        (Vec::<serde_json::Value>::new(), "CPU")
+    };
     #[cfg(target_os = "macos")]
-    {
+    let (json_rows, hw_name) = {
+        use rustspice_backend_metal::ozaki::ozaki_zgemm_3m_with;
+        let mut json_rows: Vec<serde_json::Value> = Vec::new();
+        let mut hw_name = String::from("CPU");
         let use_gpu = device != DeviceChoice::Cpu;
         let gpu = if use_gpu {
             match rustspice_backend_metal::metal_gpu::MetalOzakiGpu::new() {
@@ -740,7 +744,8 @@ fn run_bench_ozaki(
                 );
             }
         }
-    }
+        (json_rows, hw_name)
+    };
 
     if emit_json {
         let payload = serde_json::json!({
