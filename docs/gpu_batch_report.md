@@ -1,6 +1,6 @@
 # Batched DC operating points: CPU vs Apple Metal DF64 & NVIDIA CUDA
 
-Updated **2026-12-06**. This page documents `rustspice bench-batch`, which times batched DC operating points across the CPU solver batch API (`Simulator::run_batch_dc_op`), the batch kernel's pure-Rust `rayon` build (`cpu_ref`), the **Apple Silicon Metal DF64 batched Newton solver** (`rustspice-backend-metal::batch_metal`), and the optional NVIDIA `cuda-oxide` FP64 PTX kernel. For single-circuit differential benchmarks against `ngspice-47`, see [Benchmark report](benchmark_report.md); for our ETH Zurich Ozaki-II FP64 emulation study, see [Ozaki-II FP64 GPU Acceleration](ozaki_gpu_acceleration.md).
+Updated **2026-12-22**. This page documents `rustspice bench-batch`, which times batched DC operating points across the CPU solver batch API (`Simulator::run_batch_dc_op`), the batch kernel's pure-Rust `rayon` build (`cpu_ref`), the **Apple Silicon Metal DF64 batched Newton solver** (`rustspice-backend-metal::batch_metal`), and the optional NVIDIA `cuda-oxide` FP64 PTX kernel. For single-circuit differential benchmarks against `ngspice-47`, see [Benchmark report](benchmark_report.md); for our ETH Zurich Ozaki-II FP64 emulation study, see [Ozaki-II FP64 GPU Acceleration](ozaki_gpu_acceleration.md).
 
 ## Workloads
 
@@ -16,18 +16,20 @@ Updated **2026-12-06**. This page documents `rustspice bench-batch`, which times
 - **CPU batch API**: `Simulator::run_batch_dc_op` (`rayon`, one topology clone and one full CPU solve per corner). **`cpu_ref`**: the batch kernel's CPU build (`rayon`). **CUDA**: the same kernel source compiled to PTX by `cuda-oxide`, one corner per thread, FP64.
 - Differences are `max |a - b| / (1 + max(|a|, |b|))` over all corners and unknowns. Every corner the kernel does not converge is re-solved by the CPU solver and counted.
 
-## Apple M6 Metal DF64 vs 12-Core CPU Results (2026-12-06, `rustc 1.100.0`)
+## Apple M6 Metal DF64 vs 12-Core CPU Results (2026-12-22, `macOS 27.3`, `rustc 1.100.0`)
 
-`rustspice-backend-metal::batch_metal` compiles the batched Newton-Raphson DC solver into double-float (`df64`) Metal Shading Language with `fastMathEnabled = NO` and exact `ldexp` power-of-two dynamic exponent scaling (preventing high-gain CMOS Jacobian overflow on zero-FP64 Apple GPUs). Measured on **Apple M6** (`12` CPU cores + `12`-core Metal GPU, `32 GiB` UMA):
+`rustspice-backend-metal::batch_metal` compiles the batched Newton-Raphson DC solver into double-float (`df64`) Metal Shading Language with `fastMathEnabled = NO` and exact `ldexp` power-of-two dynamic exponent scaling (preventing high-gain CMOS Jacobian overflow on zero-FP64 Apple GPUs). Measured via `rustspice bench-batch --device auto` on **Apple M6** (`12` CPU cores + Apple M6 Metal GPU, `32 GiB` UMA):
 
-| Workload | Corners | CPU batch API | `cpu_ref` (12T rayon) | **Metal DF64 GPU** | Metal Throughput | Speedup vs 12T / API | `--device auto` | Max Rel. Diff | CPU Re-Solves |
-| --- | ---: | ---: | ---: | ---: | ---: | --- | --- | ---: | ---: |
-| **32-diode supply corners** | 16,384 | 66 ms | 44.5 ms | **`10.9 ms`** | **1.50M corners/s** | **4.08× vs 12T · 6.06× vs API** | `metal` | `8.9e-15`–`1.2e-12` | **0** |
-| **32-diode supply corners** | 131,072 | 420 ms | 222 ms | **`84.1 ms`** | **1.56M corners/s** | **2.64× vs 12T · 4.99× vs API** | `metal` | `8.9e-15`–`1.2e-12` | **0** |
-| **32-diode Monte Carlo** (`97` params) | 16,384 | 66 ms | 44.5 ms | **`27.3 ms`** | **600k corners/s** | **1.63× vs 12T · 2.42× vs API** | `metal` | `8.9e-15`–`1.2e-12` | **0** |
-| **100-stage CMOS supply/input** (`200` MOS) | 16,384 | ~345 ms | ~105 ms | **3.41× vs API** | — | **3.41× vs API** (cache-fit prefers CPU vs 12T) | `cpu` | `≤ 1.2e-12` | **0** |
+| Workload | Corners | CPU batch API | `cpu_ref` (12T rayon) | **Metal DF64 GPU** (`incl. init`) | Metal Throughput | Speedup vs fastest CPU | `--device auto` | Max Rel. Diff vs `cpu_ref` | CPU Re-Solves |
+| --- | ---: | ---: | ---: | ---: | ---: | --- | --- | --- | ---: |
+| **32-diode supply corners** | 128 / 1,024 | 0.51 / 3.1 ms | **0.42 / 2.0 ms** | not run (CPU chosen by cost model) | — | — | `cpu` | — | **0** |
+| **32-diode supply corners** | 16,384 | 45.5 ms | 27.6 ms | **`11.8 ms`** (`40.0 ms`) | **1.39M corners/s** | **2.33× vs 12T · 3.86× vs API** | `metal` | `1.0e-14` | **0** |
+| **32-diode supply corners** | 131,072 | 355 ms | 221 ms | **`96.8 ms`** (`125 ms`) | **1.35M corners/s** | **2.29× vs 12T · 3.67× vs API** | `metal` | `4.5e-12` | **0** |
+| **32-diode Monte Carlo** (`97` params) | 16,384 | 56.8 ms | 43.5 ms | **`27.2 ms`** (`55.4 ms`) | **603k corners/s** | **1.60× vs 12T · 2.09× vs API** | `metal` | `1.1e-14` | **0** |
+| **100-stage CMOS supply/input** (`200` MOS) | 16,384 / 131,072 | 216 / 1,829 ms | **65.3 / 568 ms** | not run (CPU chosen; slower on Metal in calibration) | — | — | `cpu` | — | **0** |
+| **100-stage CMOS Monte Carlo** (`402` params) | 16,384 | 394 ms | **135 ms** | not run (CPU chosen; slower on Metal in calibration) | — | — | `cpu` | — | **0** |
 
-Under `--device auto` (default), `rustspice` applies a per-thread workspace cache-fit heuristic on top of `rusteda-compute`: small batches (`≤ 1,024` corners) and large-workspace circuits (`100`-stage CMOS) stay on 12-core `cpu_ref`, while compact high-corner sweeps (`16k–131k` diode / MC corners) automatically dispatch to **Apple Metal DF64**, with guaranteed CPU fallback if no GPU is available.
+Under `--device auto` (default, powered directly by `rusteda-compute::device` with zero manual overrides), **all 14 workload rows route automatically according to the calibrated cost model**: small batches (`≤ 1,024` corners) and large-workspace circuits (`100`-stage CMOS, where the per-thread register/local-memory footprint makes Apple Metal slower than 12-core `cpu_ref` in forced-Metal calibration) stay on CPU without initializing a Metal device (Metal is therefore not run on those 11 rows in `--device auto` mode), while compact high-corner sweeps (`16k–131k` diode / MC corners, timed head-to-head above) automatically dispatch to **Apple Metal DF64**, with guaranteed CPU fallback if no GPU is available. Note that the `incl. init` column discloses the ~`28 ms` one-time Metal pipeline compilation cost on a fresh process.
 
 ### Prior 2026-12-05 Apple M6 12-Core CPU-Only Baseline (`cpu_ref` vs CPU API)
 

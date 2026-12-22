@@ -4,8 +4,8 @@
 </p>
 
 <p align="center">
-  <strong>Clean-room, differentiable pure-Rust SPICE circuit simulator with live 3-PDK OpenVAF OSDI compact models, KLU-class sparse LU, discrete adjoints &amp; Apple Metal FP64 (ngspice alternative).</strong><br>
-  1.47×–11.5× faster than ngspice-47 (69/69 perf cases, 0 losses) · 22/22 live 3-PDK foundry OSDI fixtures (≤ 0.089% err, 1.71×–6.05× faster) · 874/874 PASS<br><br>
+  <strong>Clean-room, differentiable pure-Rust SPICE circuit simulator with live 3-PDK OpenVAF OSDI compact models, KLU-class sparse LU, large-signal RF (<code>.hb</code>/<code>.pss</code>/load-pull/SOA), discrete adjoints &amp; Apple Metal FP64.</strong><br>
+  1.85×–10.52× faster than ngspice-47 (69/69 perf cases, median 2.97×, 0 losses under default <code>--device auto</code>) · 22/22 live 3-PDK OSDI (≤ 0.089%, 1.71×–6.05×) · 583.7 GFLOP/s Metal Ozaki-II<br><br>
   <a href="https://lab-emi.github.io/RustEDA/modules/rustspice/">Documentation</a> ·
   <a href="https://github.com/lab-emi/RustEDA">RustEDA Suite</a> ·
   <a href="docs/benchmark_report.md">Benchmarks vs ngspice-47</a> ·
@@ -22,18 +22,18 @@
 
 ## Why RustSpice
 
-RustSpice compiles SPICE netlists (`.op`, `.dc`, `.tran`, `.ac`, `.noise`) into contiguous **Structure-of-Arrays (SoA)** device kernels and **topology-specialized sparse LU solvers** (`Cranelift` JIT + KLU-class `CircuitSparseLu` + `FaerSupernodal`), running **1.47×–11.5× faster end-to-end than ngspice-47 (SPARSE 1.3 & KLU)** across **all 69 / 69 timed performance cases** — including 10k-MOSFET inverter arrays, 13.8k-MOSFET 6T SRAM transients, 3D resistor meshes, and 100k-device SoA arrays — while passing **874 / 874** judgeable cases in the 951-case differential accuracy corpus (**0 known gaps, 0 failures**), loading live **OpenVAF OSDI v0.3/v0.4** Verilog-A compact models, and computing exact **1× `LᵀUᵀ` discrete adjoint gradients** (`∂V/∂θ`).
+RustSpice compiles SPICE netlists (`.op`, `.dc`, `.tran`, `.ac`, `.noise`, `.sp`, `.hb`, `.pss`, load-pull) into contiguous **Structure-of-Arrays (SoA)** device kernels and **topology-specialized sparse LU solvers** (`Cranelift` JIT + KLU-class `CircuitSparseLu` + `FaerSupernodal`), running **1.85×–10.52× faster end-to-end than ngspice-47 (SPARSE 1.3 &amp; KLU)** across **all 69 / 69 timed performance cases** (median **`2.97×`**, `0` losses under default `--device auto`) while loading live **OpenVAF OSDI v0.3/v0.4** Verilog-A compact models and computing exact **1× `LᵀUᵀ` discrete adjoint gradients** (`∂V/∂θ`).
 
-| Benchmark & Verification Suite (Apple M6, 12 Cores, Same-Host) | Compute / GPU | RustSpice | Reference (`ngspice-47` SPARSE / KLU) | Delta / Verdict |
+| Benchmark &amp; Verification Suite (Apple M6, 12 Cores, Same-Host, 2026-12-22) | Compute / GPU | RustSpice | Reference (`ngspice-47` SPARSE / KLU) | Delta / Verdict |
 | --- | --- | ---: | ---: | --- |
 | **3-PDK Foundry OpenVAF OSDI (Phase 9A)** | **CPU (0% GPU)** | **22 / 22 PASS** (bit-exact) | `ngspice-47` KLU + OSDI | **`≤ 0.089%`** err (PSP103/BSIM4/BSIM3), **1.71×–6.05× faster** (64b SRAM) |
 | **951-case differential suite (`--teeth`)** | **CPU (0% GPU)** | **874 PASS, 0 FAIL** | Tight `ngspice-47` + `f64` oracles | **0 known gaps, 77 info, 0 blunt (`720/720` sharp)** |
-| **Fuzzing & hostile robustness** (`--seed 2`) | **CPU (0% GPU)** | **400 fuzz + 200 mutants** | `ngspice-47` | **400/400 PASS, 200/200 clean (`0` panics)** |
-| **71-case performance suite** (Apple M6, 5 reps) | **CPU (0% GPU)** | **69 / 69 timed faster e2e** | Faster of SPARSE 1.3 / KLU | **1.91×–11.5× e2e (`0` losses)**; `O(1)` 2.3 MiB streaming RSS |
+| **Fuzzing &amp; hostile robustness** (`--seed 2`) | **CPU (0% GPU)** | **400 fuzz + 200 mutants** | `ngspice-47` | **400/400 PASS, 200/200 clean (`0` panics)** |
+| **71-case performance suite** (Apple M6, 5 reps, default `--device auto`) | **CPU (0% GPU)** | **69 / 69 timed faster e2e** | Faster of SPARSE 1.3 / KLU | **1.85×–10.52× e2e (median `2.97×`, `0` losses)**; `O(1)` streaming RSS |
 | **Large 2D nonlinear arrays** (`CircuitKlu`, 5 reps) | **CPU (0% GPU)** | **414 ms** (10k MOS) / **469 ms** (13.8k SRAM) | `ngspice-47` KLU (`610 ms` / `1.17 s`) | **1.47×–2.49× faster e2e**, lower RSS (`83.4` vs `96.3 MiB`) |
 | **6-family `bench-ngspice` (b1–b6)** (Apple M6, 7 reps) | **CPU (0% GPU)** | **1.03×–4.69× e2e** | Faster of SPARSE 1.3 / KLU | **4.69×** vs `.sens` (**49.2×** vs FD loop); **1–8 orders tighter** |
-| **Batched DC corners (`bench-batch`)** (Apple M6 Metal DF64) | **Apple M6 Metal GPU** | **1.56M diode corners/s** (`84.1 ms` / 131k) | `222 ms` (12T `cpu_ref`) / `420 ms` (API) | **2.64× vs 12T · 4.99× vs API**, `0` fallbacks (`8.9e-15–1.2e-12`) |
-| **ETH Ozaki-II Metal GPU FP64 (`bench-ozaki`)** (Apple M6) | **Apple M6 Metal GPU** | **672.0 GFLOP/s** (`204.5 ms`, $n = 4096$) | `370.0 ms` (12T) / `2,183 ms` (1T) `faer` | **1.81× vs 12T · 10.67× vs 1T** (`1.51e-15` rel. err) on zero-FP64 GPU |
+| **Batched DC corners (`bench-batch --device auto`, zero overrides)** | **Apple M6 Metal GPU** | **1.35M–1.39M diode corners/s** (`96.8 ms` / 131k) | `221 ms` (12T `cpu_ref`) / `355 ms` (API) | **2.29×–2.33×** diode supply · **1.60×** 16k MC, `0` fallbacks *(100-stage CMOS chain stays on CPU where CPU is faster)* |
+| **ETH Ozaki-II Metal GPU FP64 (`bench-ozaki --device auto`, zero overrides)** | **Apple M6 Metal GPU** | **583.7 GFLOP/s** (`235.5 ms`, $n = 4096$) | `381.0 ms` (12T) / `2,151 ms` (1T) `faer` | **1.62× vs 12T · 9.13× vs 1T** (`1.51e-15` rel. err); `auto` picks CPU for $n \le 512$, Metal for $n \ge 1024$ |
 
 ## Core Capabilities
 
@@ -41,7 +41,7 @@ RustSpice compiles SPICE netlists (`.op`, `.dc`, `.tran`, `.ac`, `.noise`) into 
 - **Four-tier adaptive sparse LU + SoA SIMD**: 64-byte aligned `DeviceSoaBuffer`, conflict-free `CscGatherTable`, `CraneliftTopologyJit` (`x86_64`/`AArch64`), clean-room KLU-class **`CircuitSparseLu`** (Kuhn/MC21 transversal + Tarjan BTF + per-block AMD + Gilbert-Peierls LU + zero-allocation `refactor_block`), `FaerSupernodal` for dense-front 3D grids, adaptive LTE `.tran` (`BE -> BE -> BDF-2 -> Trapezoidal`), complex `.ac` & adjoint `.noise` ($Y(j\omega)^T \lambda = e_{\text{out}}$), and `O(1)` streaming rawfiles.
 - **Single-pass discrete adjoint sensitivities**: Computes exact DC parameter gradients `∂V/∂θ` (`9.33e-15` scale-normalized vs dense `f64` oracle; `1.2e-10`–`4.3e-10` vs 50-digit mpmath) via one `LᵀUᵀ` back-solve, with optional `PyO3` / `DLPack` adapter crate (`rustspice-py`) kept outside core Rust crates.
 - **Persistent Mixed-Signal `TransientSession` & Double-Buffered OSDI Rollback (`rusteda-ams`)**: Exposes an in-process step-wise `TransientSession` with tentative-step rollback (double-buffered OpenVAF OSDI instance state verified to `≤ 1e-12 V` on IHP `psp103` / `psp103_nqs`) and dynamic bridge-conductance LU invalidation, powering `rusteda-ams` lock-step mixed-signal co-simulation at **`2.86%` idle overhead** (`4 fs` crossing accuracy) across all 3 open PDKs.
-- **Hardware GPU acceleration & unified `--device auto`**: Exposes global `--device <auto|cpu|gpu|metal|cuda>` (default `auto`, honoring `$RUSTEDA_DEVICE`, with guaranteed CPU fallback when neither Metal nor CUDA is available), `--threads 0`, and `--format <text|json>`. Ships three GPU paths: (1) **Apple Silicon Metal DF64 Batched DC Newton solver** (`batch_metal.rs`, `fastMathEnabled=NO` + exact `ldexp` power-of-two dynamic scaling, hitting **1.56M corners/s** / **2.64×** vs 12T CPU / **4.99×** vs CPU API with `0` fallbacks), (2) **Apple Silicon Metal ETH Ozaki-II** FP64 DGEMM/ZGEMM (`metal_gpu.rs`, fused multi-modulus Barrett reduction + 4-plane aligned `MPSMatrix` + GPU `U192→FP64` CRT, hitting **672.0 GFLOP/s** / **1.81×** vs 12T CPU at `1.51e-15` rel. err), and (3) NVIDIA `cuda-oxide` FP64 batched DC (`rustspice-backend-cuda-simt::batch`).
+- **Hardware GPU acceleration &amp; unified `--device auto`**: Exposes global `--device <auto|cpu|gpu|metal|cuda>` (default `auto`, honoring `$RUSTEDA_DEVICE`, with lazy GPU probing so CPU/small decks pay `0 ms` Metal startup overhead and guaranteed CPU fallback when neither Metal nor CUDA is available), `--threads 0`, and `--format <text|json>`. Ships three GPU paths: (1) **Apple Silicon Metal DF64 Batched DC Newton solver** (`batch_metal.rs`, `fastMathEnabled=NO` + exact `ldexp` power-of-two dynamic scaling, hitting **1.35M–1.39M diode corners/s** / **2.29×–2.33×** vs 12T CPU with `0` fallbacks under genuine `--device auto`, while automatically keeping 100-stage CMOS chains on CPU where CPU is faster), (2) **Apple Silicon Metal ETH Ozaki-II** FP64 DGEMM/ZGEMM (`metal_gpu.rs`, fused multi-modulus Barrett reduction + 4-plane aligned `MPSMatrix` + GPU `U192→FP64` CRT, hitting **583.7 GFLOP/s** / **1.62×** vs 12T CPU at `1.51e-15` rel. err for $n=4096$), and (3) NVIDIA `cuda-oxide` FP64 batched DC (`rustspice-backend-cuda-simt::batch`).
 
 ## Quick Start
 

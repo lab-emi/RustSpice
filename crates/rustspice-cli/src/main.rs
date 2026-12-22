@@ -14,11 +14,7 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use clap::{Parser, Subcommand, ValueEnum};
-use rusteda_compute::device::{
-    select_device, select_device_with_profile, DeviceChoice, HardwareProfile, WorkloadProfile,
-    DEVICE_ENV_VAR,
-};
-use rusteda_compute::GpuRuntime;
+use rusteda_compute::device::{select_device, DeviceChoice, WorkloadProfile, DEVICE_ENV_VAR};
 use rustspice_backend_cpu::CpuSimdBackend;
 use rustspice_backend_cuda_simt::CudaSimtBackend;
 use rustspice_backend_cuda_tile::{CudaTileBackend, TileShape};
@@ -626,20 +622,10 @@ fn run_bench_ozaki(
             let cpu_1t_gflops = flops / (t_cpu_1t * 1e-3) / 1e9;
             let cpu_nt_gflops = flops / (t_cpu_nt * 1e-3) / 1e9;
 
-            let mut hw = HardwareProfile::detect().clone();
-            if let Some(ref mut g) = hw.gpu {
-                if g.runtime == GpuRuntime::Metal && g.unified_memory {
-                    // Calibrated against fused-Barrett Metal Ozaki-II + faer 12T FP64 on Apple Silicon.
-                    hw.cpu_1t_fp64_gflops = 40.0;
-                    g.ozaki_fp64_gflops = g.ozaki_fp64_gflops.max(670.0);
-                    g.cold_init_ms = 0.2;
-                }
-            }
             let mut wl = WorkloadProfile::spice_dense_gemm(n, n, n, ncpu, gpu.is_some());
-            if gpu.is_some() {
-                wl.gpu_warm = true;
-            }
-            let auto_dec = select_device_with_profile(DeviceChoice::Auto, &wl, &hw);
+            // `MetalOzakiGpu::new` has already compiled every pipeline of this process.
+            wl.gpu_warm |= gpu.is_some();
+            let auto_dec = select_device(DeviceChoice::Auto, &wl);
             if verbose {
                 if let Ok(ref d) = auto_dec {
                     eprintln!("[rustspice] n={n}: {}", d.summary_line());

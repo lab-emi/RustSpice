@@ -52,18 +52,17 @@ pub struct PeakInfo {
     pub tied_peak: bool,
 }
 
-fn port_dz(sim: &Simulator, i: usize, order: usize) -> Z {
-    if order == 0 {
-        return Z::ONE;
-    }
+/// Derivative of a port's termination in harmonic zone `zone` with respect to
+/// its `z0`. DC always sees `z0`, whatever the baseband termination is.
+fn port_dz(sim: &Simulator, i: usize, zone: usize) -> Z {
     let src = &sim.netlist.v_sources[i];
     let Some(port) = sim.netlist.rf.ports.get(&src.name) else {
         return Z::ONE;
     };
-    if port.z.contains_key(&order) {
+    if port.z.contains_key(&zone) {
         return Z::ZERO;
     }
-    if let Some(&gamma) = port.gamma.get(&order) {
+    if let Some(&gamma) = port.gamma.get(&zone) {
         let dz = impedance(Z::ONE, gamma);
         return if dz.is_finite() { dz } else { Z::ZERO };
     }
@@ -105,12 +104,8 @@ fn residual_derivative(
             line.stamp(&mut entries, s, i, h.omega().im);
         }
         for (r, c, mut z) in entries {
-            if let Kind::Port(i) = p.kind {
-                z *= port_dz(
-                    sim,
-                    i,
-                    h.orders.iter().map(|k| k.unsigned_abs() as usize).sum(),
-                );
+            if let (Kind::Port(i), true) = (&p.kind, h.index > 0) {
+                z *= port_dz(sim, *i, h.zone());
             }
             g.add(
                 &mut df,

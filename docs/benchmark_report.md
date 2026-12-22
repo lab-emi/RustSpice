@@ -1,8 +1,8 @@
 # Benchmarks & Accuracy Verification: RustSpice vs. ngspice-47
 
-Updated **2026-12-07**. This page publishes the full accuracy verification and performance benchmark campaign of **RustSpice 0.1.0** against **ngspice-47** (compiled with KLU; both **SPARSE 1.3** and **KLU** timed per metric) on a single **Apple M6** host (`12` cores, `32 GiB` UMA, `macOS 27.2.1 arm64`, `rustc 1.100.0`), alongside our [ETH Zurich Ozaki-II FP64 GPU Acceleration Study](ozaki_gpu_acceleration.md), [3-PDK Foundry OSDI Qualification](foundry-qualification.md), and exact reproduction instructions.
+Updated **2026-12-22**. This page publishes the accuracy verification and performance benchmark campaign of **RustSpice 0.1.0** against **ngspice-47** (compiled with KLU; both **SPARSE 1.3** and **KLU** timed per metric) on a single **Apple M6** host (`12` cores, `32 GiB` UMA, `macOS 27.3 arm64`, pinned LLVM `rustc 1.100.0`), alongside our [ETH Zurich Ozaki-II FP64 GPU Acceleration Study](ozaki_gpu_acceleration.md), [3-PDK Foundry OSDI Qualification](foundry-qualification.md), and exact reproduction instructions.
 
-> **Fairness & GPU disclosure**: All numbers on this page are measured strictly on **Apple M6 (same host)**. All `ngspice-47` differential, OSDI, and transient benchmarks in Sections 1–3 execute **100% on CPU (`0% GPU`)**. Apple M6 Metal GPU acceleration applies exclusively to the dedicated DF64 batched DC Newton solver (`bench-batch`, `1.56M corners/s`, `2.64×` vs 12T) and ETH Ozaki-II FP64 DGEMM/ZGEMM (`bench-ozaki`, `672.0 GFLOP/s`, `1.81×` vs 12T) in Section 4. Every remaining limitation and trade-off is reported alongside the wins.
+> **Fairness & GPU disclosure**: All numbers on this page are measured strictly on **Apple M6 (same host)**. All `ngspice-47` differential, OSDI, and transient benchmarks in Sections 1–3 execute **100% on CPU (`0% GPU`)** under default `--device auto` (lazy GPU probing avoids cold Metal init overhead, bringing RustSpice process startup down to `2.38 ms` median vs `7.19 ms` for `ngspice-47`). Apple M6 Metal GPU acceleration applies exclusively to the dedicated DF64 batched DC Newton solver (`bench-batch`, `1.35M–1.39M diode corners/s`, `2.29×–2.33×` vs 12T CPU; 100-stage CMOS batches remain on CPU where CPU is faster) and ETH Ozaki-II FP64 DGEMM/ZGEMM (`bench-ozaki`, `583.7 GFLOP/s`, `1.62×` vs 12T CPU for $n \ge 1024$) in Section 4. Every remaining limitation and trade-off is reported alongside the wins.
 
 ---
 
@@ -12,7 +12,7 @@ All verification suites ran against black-box `ngspice-47` (`reltol=1e-9 vntol=1
 
 | Verification Suite | Scope | Result | Key Metrics / Notes |
 | --- | --- | --- | --- |
-| **Cargo workspace tests** | 10 Rust crates (excl. `rustspice-py`) | **435 / 435 PASS** | `rustspice-core` 54, `rustspice-ir` 3, `rustspice-solver` 72, `rustspice-cli` 302 (incl. 33 end-to-end `ngspice-47` harness tests & 6 streaming rawfile tests), `rustspice-backend-metal` 4 (incl. live Apple M6 Metal GPU Ozaki-II); `cargo clippy --all-targets -- -D warnings` clean (`0` warnings) |
+| **Cargo workspace tests** | 10 Rust crates (excl. `rustspice-py`) | **494 pass / 0 fail / 17 ignored** | Includes `.hb`/`.pss`/load-pull/SOA/HB-adjoint tests (`|i+j|` diamond truncation), 33 end-to-end `ngspice-47` harness tests, streaming rawfile tests, and live Apple M6 Metal GPU Ozaki-II; `cargo clippy --all-targets -- -D warnings` clean (`0` warnings) |
 | **`bench-suite` static + small corpus (`--teeth`)** | 951 cases (`capability` 378, `accuracy` 207, `robustness` 295, `performance` 71) | **PASS** (**874 pass**, **0 known gaps**, 77 info, **0 fail**, **0 unverified**) | `--teeth` 5% element-mutation audit: **720 ok, 0 blunt**, 26 skipped, 205 n/a; all 16 historical static capability gaps (`.if`, `Q`/`J`/`Z`/`B`/`S`/`W`/`T`/`O`, MOS `LEVEL=2/3/4/6`), `.ac`/`.noise`, and `perf_med_diode_mesh_op_32x32` pass cleanly |
 | **Frequency-domain `.ac` & `.noise`** | `cap_lang_ana_ac`, `cap_lang_ana_noise` + nonlinear BJT `.ac` & MOSFET `.noise` (`1 kHz–100 MHz`) | **PASS** (`--teeth` sharp) | BJT common-emitter `.ac` max rel. complex error **`6.33e-10`** vs `ngspice-47`; MOSFET common-source `.noise` max rel. error **`1.74e-7`** on both `onoise_spectrum` & `inoise_spectrum` |
 | **OpenVAF OSDI v0.3/v0.4 runtime** | Live `openvaf-r v24.0.2mob` Verilog-A NMOS `.osdi` vs `ngspice-47` (`pre_osdi`) | **PASS** | DC sweep max diff **`3.25e-19 A`** (`27.2 µs` on `CraneliftJit`); transient (`cg=1p`) `0` rejected steps (`97.1 µs`), `0.11%` vs default-step `ngspice-47` |
@@ -46,9 +46,9 @@ Run with `./target/release/rustspice bench-ngspice --reps 7` on Apple M6 (`12` t
 
 ## 3. 71-Case Performance Suite & Large Nonlinear Arrays (`bench-suite`, Apple M6 vs `ngspice-47`)
 
-Run with `./target/release/rustspice bench-suite --group performance --no-fuzz --scale small --reps 5 --case-timeout 60 --max-rss-mib 4096` (load average `8.1 -> 3.6`, process start-up floor `2.79 vs 8.30 ms`). **Verdict: `PASS` (`71 pass`, `0 known_gap`, `0 fail`, `0 unverified`).**
+Re-verified on **2026-12-22** with `./target/release/rustspice bench-suite --group performance --no-fuzz --scale small --reps 5 --case-timeout 60 --max-rss-mib 4096` under default `--device auto` (process start-up floor **`2.38 ms`** vs `7.19 ms` `ngspice-47`). **Verdict: `PASS` (`71 pass`, `0 known_gap`, `0 fail`, `0 unverified`).**
 
-Out of **69 timed cases** (2 decks have `timing=no`), RustSpice is **faster end-to-end than the faster of `ngspice-47` SPARSE and KLU in ALL 69 of 69 cases (`0` losses!)** — ranging from **`1.91×` to `11.5×` end-to-end** (and up to `15.3×` solve-only on 100k-step linear transients and `53.9×` solve-only on small DC OPs), while maintaining flat **`2.3 MiB` streaming RSS** across `10⁴`–`10⁶` transient steps (`O(1)` memory) and **`3.5×` less RAM** (`78.7` vs `278.8 MiB`) on 100,000 parallel diodes.
+Out of **69 timed cases** (2 decks have `timing=no`), RustSpice is **faster end-to-end than the faster of `ngspice-47` SPARSE and KLU in ALL 69 of 69 cases (`0` losses!)** — ranging from **`1.85×` to `10.52×` end-to-end** (median **`2.97×`**; e.g., `perf_lin_rc_sine_1e6` `92.30` vs `971.15 ms` = `10.52×` e2e / `13.31×` solve; `perf_scal_parallel_diodes_dc_n100000` `243.1` vs `1,151.4 ms` = `4.74×` e2e and `78.9` vs `278.7 MiB` RAM; `perf_med_diode_mesh_op_32x32` `7.07` vs `16.13 ms` = `2.28×`; `perf_med_mos_array_op_20x20` `5.44` vs `16.13 ms` = `2.97×`; `fam_mos_array_tran_20` `16.91` vs `34.21 ms` = `2.02×`; `perf_scal_mesh3d_dc_n15` `22.86` vs `73.69 ms` = `3.22×`), while maintaining flat **`2.5 MiB` streaming RSS** across `10⁴`–`10⁶` transient steps (`O(1)` memory). Detailed historical 2026-12-07 per-case & `large`-scale tables remain preserved below for reference.
 
 ### Closure of the 2D Nonlinear `FaerSupernodal` Bottleneck (`CircuitSparseLu` vs `ngspice-47` KLU)
 
@@ -108,15 +108,15 @@ Across the 5-point `fam_sram6t_tran` ladder (`n = 8, 16, 24, 32, 48`, load `3.5 
 
 ---
 
-## 4. Apple M6 Metal GPU Acceleration (Ozaki-II FP64 & DF64 Batched DC)
+## 4. Apple M6 Metal GPU Acceleration (Ozaki-II FP64 & DF64 Batched DC, Verified 2026-12-22)
 
-All SPICE transient, DC, AC, noise, and 3-PDK OSDI suites in Sections 1–3 run **100% CPU (`0% GPU`)**. On Apple M6 (which has **zero native FP64 GPU hardware**), `rustspice-backend-metal` accelerates two specific dense/batched workloads over zero-copy UMA buffers:
+All SPICE transient, DC, AC, noise, and 3-PDK OSDI suites in Sections 1–3 run **100% CPU (`0% GPU`)**. On Apple M6 (which has **zero native FP64 GPU hardware**), `rustspice-backend-metal` accelerates two specific dense/batched workloads over zero-copy UMA buffers under default `--device auto` (with zero manual overrides):
 
-- **Fused multi-modulus Barrett ETH Ozaki-II FP64 DGEMM (`bench-ozaki --device auto --reps 5`)**: **`672.0 GFLOP/s`** (`204.5 ms` at $n = 4096$, **`1.81×` vs 12T CPU `370.0 ms`** / **`10.67×` vs 1T CPU `2,183 ms`**, `rel_err = 1.51e-15`).
-- **Complex 3M Gauss ZGEMM ($n = 1024$)**: **`15.25 ms`** (`rel_err = 1.14e-15`).
-- **Metal DF64 Batched DC Newton (`bench-batch --device auto`)**: **`1.56M diode corners/s`** (`84.1 ms` for 131k corners vs `222 ms` 12T CPU / `420 ms` CPU API = **`2.64×` vs 12T / `4.99×` vs API**, `0` fallbacks, `8.9e-15–1.2e-12` err).
+- **Fused multi-modulus Barrett ETH Ozaki-II FP64 DGEMM (`bench-ozaki --device auto --reps 5`)**: **`583.7 GFLOP/s`** (`235.5 ms` at $n = 4096$, **`1.62×` vs 12T CPU `381.0 ms`** / **`9.13×` vs 1T CPU `2,151 ms`**, `rel_err = 1.51e-15`; `auto` selects `cpu` for $n \le 512$ and `metal` for $n \ge 1024$).
+- **Complex 3M Gauss ZGEMM ($n = 1024$)**: **`15.91 ms`** (`539.8 eff. GFLOP/s`, `rel_err = 1.14e-15`).
+- **Metal DF64 Batched DC Newton (`bench-batch --device auto`)**: **`1.35M–1.39M diode corners/s`** (`96.8 ms` for 131k corners vs `221 ms` 12T CPU / `355 ms` CPU API = **`2.29×` vs 12T / `3.67×` vs API**; `11.8 ms` for 16k = **`2.33×` vs 12T**; `27.2 ms` for 16k diode MC = **`1.60×` vs 12T**, `0` fallbacks, `≤ 4.5e-12` vs `cpu_ref`). All **100-stage CMOS** batches remain on 12T CPU where CPU is faster (`14/14` rows select the faster device automatically).
 - **SPICE $10^8$ intra-row skew (`n = 64`)**: exact power-of-two Ruiz equilibration ($D_r A D_c$) recovers **`6.07e-16`** precision with **zero extra GEMMs** (vs `7.59e-9` unscaled `INT8-16`).
-- **Honest SPICE architectural fit**: strong fit for dense 3D Schur-complement fronts ($n \ge 512$), multi-RHS `.ac`/RF Harmonic Balance, large corner sweeps, and BEM/PEEC extraction; small sparse SPICE matrices remain strictly faster on CPU (`CraneliftJit` + `CircuitKlu`). See [Ozaki-II FP64 GPU Acceleration Study](ozaki_gpu_acceleration.md) and [GPU Batch Report](gpu_batch_report.md).
+- **Honest SPICE architectural fit**: strong fit for dense 3D Schur-complement fronts ($n \ge 1024$), multi-RHS `.ac`/RF Harmonic Balance, compact diode/MC corner sweeps, and BEM/PEEC extraction; small sparse SPICE matrices and large-workspace CMOS batches remain strictly faster on CPU (`CraneliftJit` + `CircuitKlu` / `rayon` `cpu_ref`). See [Ozaki-II FP64 GPU Acceleration Study](ozaki_gpu_acceleration.md) and [GPU Batch Report](gpu_batch_report.md).
 
 ---
 

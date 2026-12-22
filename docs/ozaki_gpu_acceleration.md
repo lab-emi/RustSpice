@@ -1,6 +1,6 @@
 # ETH Zurich Ozaki-II FP64 GPU Acceleration Study
 
-Updated **2026-12-06**. This technical report evaluates GPU acceleration opportunities for RustSpice based on the ETH Zurich paper *"FP64 Is All You Want, INT8 Is All You Need, FP4/6/8 Is All You Have"* (Mazumder, Calotoiu, and Hoefler, `arXiv:2609.37693v1`, September 2026), and presents a **live, verified Rust + Apple Silicon Metal GPU implementation** (`rustspice-backend-metal::{ozaki, metal_gpu}`) reproducing full 53-bit IEEE-754 FP64 DGEMM and Complex 3M ZGEMM on an **Apple M6 GPU** that has **zero native FP64 hardware** — reaching **`672.0 GFLOP/s`** (**1.81×** faster than the 12-core Apple M6 CPU and **10.67×** faster than 1T CPU) at $n = 4096$ with **`1.51e-15`** relative Frobenius error.
+Updated **2026-12-22**. This technical report evaluates GPU acceleration opportunities for RustSpice based on the ETH Zurich paper *"FP64 Is All You Want, INT8 Is All You Need, FP4/6/8 Is All You Have"* (Mazumder, Calotoiu, and Hoefler, `arXiv:2609.37693v1`, September 2026), and presents a **live, verified Rust + Apple Silicon Metal GPU implementation** (`rustspice-backend-metal::{ozaki, metal_gpu}`) reproducing full 53-bit IEEE-754 FP64 DGEMM and Complex 3M ZGEMM on an **Apple M6 GPU** that has **zero native FP64 hardware** — reaching **`583.7 GFLOP/s`** (**1.62×** faster than the 12-core Apple M6 CPU and **9.13×** faster than 1T CPU) at $n = 4096$ with **`1.51e-15`** relative Frobenius error.
 
 ## 1. Core Idea of ETH Ozaki-II & Hardware Instantiation
 
@@ -33,17 +33,20 @@ Furthermore, although Apple Metal Shading Language has **no `double` type**, it 
 
 ## 2. Live Apple M6 GPU Measurements (`rustspice bench-ozaki --device auto --reps 5`)
 
-### 2.1 Fused Multi-Modulus Barrett Reduction Update (2026-12-06)
+### 2.1 Fused Multi-Modulus Barrett Reduction (Verified 2026-12-22, `macOS 27.3`, `rustc 1.100.0`)
 
-In our 2026-12-06 optimization pass (`metal_gpu.rs`), replacing per-modulus 64-bit integer divisions with **fused multi-modulus Barrett reduction** (single pass over 53-bit `i64` mantissas, zero 64-bit hardware divisions) and **4-plane-aligned `MPSMatrix` layouts** accelerated Metal Ozaki-II by **`2.19×`** over the initial 2026-12-05 GPU baseline, overtaking the full 12-core Apple M6 CPU (`faer` FP64) decisively:
+Replacing per-modulus 64-bit integer divisions with **fused multi-modulus Barrett reduction** (single pass over 53-bit `i64` mantissas, zero 64-bit hardware divisions) and **4-plane-aligned `MPSMatrix` layouts** (`metal_gpu.rs`) overtakes the full 12-core Apple M6 CPU (`faer` FP64) starting at $n = 1024$:
 
-| Workload ($n$) | CPU 1T (`faer`) | CPU 12T (`faer`) | Initial Metal (2026-12-05) | **Optimized Metal (2026-12-06)** | Speedup vs 12T / 1T / Prior GPU | `--device auto` | Rel. Frob. Error |
+| Workload ($n$) | CPU 1T (`faer`) | CPU 12T (`faer`) | **Metal GPU Total** | **GPU Eff. FP64** | Speedup vs 12T / 1T | `--device auto` | Rel. Frob. Error |
 | --- | ---: | ---: | ---: | ---: | --- | --- | ---: |
-| $n = 2048$ (`M16-17`) | 278.7 ms | 52.0 ms | 84.2 ms (204 GFLOP/s) | **`28.6 ms` (`600 GFLOP/s`)** | **1.82× vs 12T · 9.75× vs 1T · 2.94× vs prior** | `metal` | **`1.50e-15`** |
-| $n = 4096$ (`M16-19`) | 2,183.0 ms | 370.0 ms | 448.8 ms (306 GFLOP/s) | **`204.5 ms` (`672.0 GFLOP/s`)** | **1.81× vs 12T · 10.67× vs 1T · 2.19× vs prior** | `metal` | **`1.51e-15`** |
-| $n = 1024$ (Complex 3M) | ~139 ms | ~24.4 ms | 56.5 ms (152 GFLOP/s) | **`15.25 ms` (3M ZGEMM)** | **1.60× vs 12T · 3.71× vs prior** | `metal` | **`1.14e-15`** |
+| $n = 256$ (`M16-16`) | 0.52 ms | 0.17 ms | 1.18 ms | 28.5 GFLOP/s | 0.14× vs 12T · 0.45× vs 1T | `cpu` | **`4.88e-16`** |
+| $n = 512$ (`M16-16`) | 4.06 ms | 0.79 ms | 3.00 ms | 89.3 GFLOP/s | 0.26× vs 12T · 1.35× vs 1T | `cpu` | **`7.27e-16`** |
+| $n = 1024$ (`M16-16`) | 32.83 ms | 5.75 ms | **`5.01 ms`** | **428.9 GFLOP/s** | **1.15× vs 12T · 6.56× vs 1T** | `metal` | **`1.08e-15`** |
+| $n = 2048$ (`M16-17`) | 266.74 ms | 46.56 ms | **`30.97 ms`** | **554.8 GFLOP/s** | **1.50× vs 12T · 8.61× vs 1T** | `metal` | **`1.50e-15`** |
+| $n = 4096$ (`M16-19`) | 2,150.67 ms | 381.00 ms | **`235.46 ms`** | **583.7 GFLOP/s** | **1.62× vs 12T · 9.13× vs 1T** | `metal` | **`1.51e-15`** |
+| $n = 1024$ (Complex 3M) | — | ~23.93 ms | **`15.91 ms`** | **539.8 eff. GFLOP/s** | **~1.50× vs 12T** | `metal` | **`1.14e-15`** |
 
-Under `--device auto` (default), `rustspice` selects `cpu` for small matrices ($n \le 256$) and `metal` for $n \ge 512$, falling back cleanly to CPU whenever no GPU is available.
+Under `--device auto` (default, using `rusteda-compute` with zero manual overrides), `rustspice` selects `cpu` for $n \le 512$ (where 12-core CPU is faster) and `metal` for $n \ge 1024$ (where Metal beats 12-core CPU), falling back cleanly to CPU whenever no GPU is available.
 
 ### 2.2 Initial 2026-12-05 Phase Breakdown (`M16` Baseline)
 

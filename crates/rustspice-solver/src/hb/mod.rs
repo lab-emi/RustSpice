@@ -154,15 +154,11 @@ fn network(sim: &mut Simulator, g: &Grid, op: &[f64]) -> SimResult<Vec<Vec<Entry
     for h in g.harmonics.iter().skip(1) {
         let mut terms = Vec::new();
         let mut opens = Vec::new();
-        let order = h
-            .orders
-            .iter()
-            .map(|x| x.unsigned_abs() as usize)
-            .sum::<usize>();
+        let zone = h.zone();
         for (br, z0, port, file) in &loads {
-            let z = if let Some(&[r, x]) = port.z.get(&order) {
+            let z = if let Some(&[r, x]) = port.z.get(&zone) {
                 Z::new(r, x)
-            } else if let Some(&gamma) = port.gamma.get(&order) {
+            } else if let Some(&gamma) = port.gamma.get(&zone) {
                 impedance(*z0, gamma)
             } else if let Some(file) = file {
                 let (r, x) = file.eval_y(h.freq_hz)[0];

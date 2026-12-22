@@ -18,6 +18,13 @@ impl Harmonic {
     pub fn start(&self, n: usize) -> usize {
         (2 * self.index).saturating_sub(1) * n
     }
+    /// Harmonic zone `|i + j|` of the product `i f1 + j f2`, which selects a
+    /// port's `z_hK` or `gamma_hK`. For closely spaced tones the in-band
+    /// products such as `2 f1 - f2` lie in zone 1 and share the fundamental
+    /// termination, while `f2 - f1` lies in the baseband zone 0.
+    pub fn zone(&self) -> usize {
+        self.orders.iter().sum::<i32>().unsigned_abs() as usize
+    }
 }
 
 pub struct Grid {

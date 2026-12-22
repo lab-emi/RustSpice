@@ -12,10 +12,7 @@ use std::path::PathBuf;
 use std::time::Instant;
 
 use clap::Args;
-use rusteda_compute::device::{
-    select_device_with_profile, DeviceChoice, HardwareProfile, WorkloadProfile,
-};
-use rusteda_compute::GpuRuntime;
+use rusteda_compute::device::{select_device, DeviceChoice, WorkloadProfile};
 use rustspice_backend_cpu::{BatchCircuitInput, BatchCircuitOutput};
 use rustspice_backend_cuda_simt::batch::CudaBatchSolver;
 #[cfg(target_os = "macos")]
@@ -281,20 +278,6 @@ fn run_workload(
     let mut rows = Vec::new();
     let nodes = sim.topology.soa.num_nodes;
     let devices = sim.topology.soa.diode_names.len() + sim.topology.soa.mos_names.len();
-    let workspace_slots = sim
-        .batch_dc_plan(&make(1))
-        .map(|(p, _)| p.workspace_slots())
-        .unwrap_or(nodes * 4);
-    let mut hw = HardwareProfile::detect().clone();
-    if let Some(ref mut g) = hw.gpu {
-        if g.runtime == GpuRuntime::Metal && g.unified_memory {
-            // Compact circuits (<= 512 workspace slots, e.g. 32-diode cascade) stay cache-resident
-            // on Apple Silicon Metal DF64 (1.6x-2.6x vs 12T CPU); wider circuits spill to UMA RAM.
-            let cache_fit = (512.0 / (workspace_slots.max(512) as f64)).powf(1.5);
-            g.df64_gflops = (1600.0 * cache_fit).max(60.0);
-            g.cold_init_ms = 0.5;
-        }
-    }
     for &n in counts {
         let reps = if n > 100_000 {
             args.reps.min(3)
@@ -302,10 +285,9 @@ fn run_workload(
             args.reps
         };
         let mut wl = WorkloadProfile::spice_batch_dc(n, nodes, devices, threads, gpu.is_some());
-        if gpu.is_some() {
-            wl.gpu_warm = true;
-        }
-        let auto_decision = select_device_with_profile(DeviceChoice::Auto, &wl, &hw);
+        // `init_gpu` has already compiled the kernel; its time is reported as `gpu_init_ms`.
+        wl.gpu_warm |= gpu.is_some();
+        let auto_decision = select_device(DeviceChoice::Auto, &wl);
         let auto_selected = auto_decision
             .as_ref()
             .map_or("cpu".to_owned(), |d| d.selected.name().to_owned());

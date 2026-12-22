@@ -350,6 +350,64 @@ P2 n 0 z0=50
 }
 
 #[test]
+fn two_tone_port_reference_follows_the_harmonic_zone_of_each_product() {
+    // IM3 and the second-order products reach the output through both nonlinear stages, so
+    // d(IMD3)/d(P2.z0) needs the right termination derivative in zones 0, 1, 2 and 3.
+    let deck = "two-tone stage with harmonic terminations
+P1 in 0 z0=50 type=twotone freq=28G dbm=-10 freq2=28.01G dbm2=-11
+R1 in 0 55
+B1 0 out I=0.1*v(in)-0.25*v(in)*v(in)*v(in)+0.05*v(in)*v(in)-0.004*v(out)*v(out)+0.002*v(out)*v(out)*v(out)
+R2 out 0 70
+P2 out 0 z0=50 LOAD
+.hb fund=(28G,28.01G) nharm=(3,3) maxorder=3
+.end";
+    let opts = AdjointOptions {
+        params: vec!["P2.z0".into(), "P1.z0".into()],
+        metrics: vec!["imd3_dbc".into(), "gt_db".into(), "oip3_dbm".into()],
+        ..Default::default()
+    };
+    let file = std::env::temp_dir().join(format!("rustspice-zone-{}.s1p", std::process::id()));
+    fs::write(
+        &file,
+        "# GHz S RI R 50\n0 0.3 0.1\n28 0.2 0.1\n90 -0.3 0.4\n",
+    )
+    .unwrap();
+    for load in [
+        String::new(),
+        "gamma_h3=(1,0)".into(),
+        "gamma_h2=(-1,0) gamma_h3=(1,0)".into(),
+        "gamma_h1=(0.2,0.3) z_h2=5+j40".into(),
+        format!("z_file=\"{}\"", file.display()),
+    ] {
+        let at = |z: f64| {
+            let port = format!("P2 out 0 z0={z}");
+            let deck = deck.replace("LOAD", &load);
+            hb(&deck.replace("P2 out 0 z0=50", &port), usize::MAX, None).summary
+        };
+        let base = deck.replace("LOAD", &load);
+        let lu = hb(&base, usize::MAX, Some(&opts)).adjoint.unwrap();
+        let gm = hb(&base, 0, Some(&opts)).adjoint.unwrap();
+        let h = 1e-3;
+        let (plus, minus) = (at(50. + h), at(50. - h));
+        for (key, a, b) in [
+            ("imd3_dbc", plus.imd3_dbc, minus.imd3_dbc),
+            ("gt_db", plus.gt_db, minus.gt_db),
+            ("oip3_dbm", plus.oip3_dbm, minus.oip3_dbm),
+        ] {
+            let slope = (a.unwrap() - b.unwrap()) / (2. * h);
+            let d = lu.metrics[key].d_params["P2.z0"];
+            assert!(
+                (d - slope).abs() < 1e-6 * slope.abs().max(1e-2),
+                "{load} {key}: adjoint {d:e}, reference {slope:e}"
+            );
+            let other = gm.metrics[key].d_params["P2.z0"];
+            assert!((d - other).abs() < 1e-8 * d.abs().max(1e-2), "{load} {key}");
+        }
+    }
+    fs::remove_file(file).unwrap();
+}
+
+#[test]
 fn hierarchical_and_unknown_parameters() {
     let deck = "subckt
 .subckt stage a b scale=2

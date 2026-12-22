@@ -79,6 +79,106 @@ fn harmonic_short_open_and_impedance() {
     assert!((run("z_h2=0.1+0j") + 0.2 / (10. + 1. / 50.)).abs() < 1e-8);
 }
 
+/// `out` is driven by an ideal current source, so `R2` keeps an open port from floating.
+fn terminated_cubic(load: &str, threshold: usize) -> rustspice_solver::hb::Spectrum {
+    let port = "P2 out 0 portnum=2 z0=50";
+    assert!(CUBIC.contains(port));
+    hb(
+        &CUBIC.replace(port, &format!("R2 out 0 50\n{port} {load}")),
+        threshold,
+    )
+}
+
+#[test]
+fn two_tone_harmonic_terminations_cover_a_zone_and_leave_in_band_im3_alone() {
+    // A cubic gives |IM3| = 0.75 g3 A^3 and |H1| = g1 A - 2.25 g3 A^3 of current, and both see
+    // the 25 Ohm of R2 in parallel with the fundamental termination of P2.
+    let fundamental = 0.1_f64 * 0.1 - 2.25 * 0.02 * 0.1f64.powi(3);
+    let im = 0.75 * 0.02 * 0.1f64.powi(3);
+    let imd = 20. * (im / fundamental).log10();
+    let volts = |data: &rustspice_solver::hb::Spectrum, orders: [i32; 2]| {
+        let mirror = orders.map(|k| -k);
+        let h = data
+            .harmonics
+            .iter()
+            .find(|h| h.orders == orders || h.orders == mirror)
+            .unwrap();
+        let [re, im] = data.node_phasors["out"][h.index];
+        re.hypot(im)
+    };
+    for threshold in [2000, 0] {
+        let matched = terminated_cubic("", threshold);
+        for load in ["gamma_h3=(1,0)", "gamma_h3=(-1,0)", "z_h3=5+j40"] {
+            let data = terminated_cubic(load, threshold);
+            let summary = &data.summary;
+            assert!((summary.imd3_dbc.unwrap() - imd).abs() < 1e-4, "{load}");
+            for (value, reference) in [
+                (summary.iip3_dbm, matched.summary.iip3_dbm),
+                (summary.oip3_dbm, matched.summary.oip3_dbm),
+            ] {
+                assert!((value.unwrap() - reference.unwrap()).abs() < 1e-6, "{load}");
+            }
+            for orders in [[1, 0], [0, 1], [2, -1], [-1, 2]] {
+                let (v, reference) = (volts(&data, orders), volts(&matched, orders));
+                assert!((v / reference - 1.).abs() < 1e-6, "{load} {orders:?}");
+            }
+        }
+        // The termination still reaches every product of the third zone.
+        let open = terminated_cubic("gamma_h3=(1,0)", threshold);
+        let short = terminated_cubic("gamma_h3=(-1,0)", threshold);
+        for orders in [[3, 0], [2, 1], [1, 2], [0, 3]] {
+            let reference = volts(&matched, orders);
+            assert!(reference > 1e-6);
+            assert!((volts(&open, orders) / reference - 2.).abs() < 1e-6);
+            assert!(volts(&short, orders) < 1e-6 * reference);
+        }
+        // The in-band IM3 tones follow the fundamental termination instead.
+        let short = terminated_cubic("gamma_h1=(-1,0)", threshold);
+        assert!(volts(&short, [2, -1]) < 1e-6 * volts(&matched, [2, -1]));
+        assert!((volts(&short, [2, 1]) / volts(&matched, [2, 1]) - 1.).abs() < 1e-6);
+    }
+}
+
+#[test]
+fn second_harmonic_termination_leaves_the_two_tone_baseband_alone() {
+    let run = |load: &str| {
+        let data = hb(
+            &format!(
+                "square law two tone
+P1 in 0 z0=50 type=twotone freq=1G dbm=-10 freq2=1.01G dbm2=-10
+R1 in 0 50
+B1 0 out I=v(in)*v(in)
+R2 out 0 50
+P2 out 0 z0=50 {load}
+.hb fund=(1G,1.01G) nharm=(2,2) maxorder=2
+.end"
+            ),
+            2000,
+        );
+        let volts = |sum: i32, difference: bool| {
+            let h = data
+                .harmonics
+                .iter()
+                .find(|h| {
+                    h.index > 0
+                        && h.orders.iter().sum::<i32>().abs() == sum
+                        && (h.orders[0] * h.orders[1] < 0) == difference
+                })
+                .unwrap();
+            let [re, im] = data.node_phasors["out"][h.index];
+            re.hypot(im)
+        };
+        (volts(0, true), volts(2, false))
+    };
+    let (baseband, second) = run("");
+    // (A cos a + A cos b)^2 holds A^2 cos(a - b), across 25 Ohm.
+    assert!((baseband - 25. * 0.01).abs() < 1e-8, "{baseband}");
+    let (kept, shorted) = run("gamma_h2=(-1,0)");
+    assert!((kept / baseband - 1.).abs() < 1e-9 && shorted < 1e-9 * second);
+    let (kept, opened) = run("gamma_h2=(1,0)");
+    assert!((kept / baseband - 1.).abs() < 1e-9 && (opened / second - 2.).abs() < 1e-6);
+}
+
 #[test]
 fn shooting_rectifier_closes_period_against_harmonic_balance() {
     let deck = "rectifier
