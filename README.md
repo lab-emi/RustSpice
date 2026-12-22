@@ -16,7 +16,9 @@ Circuit simulation, implemented in Rust. Solve circuit operating points, transie
 
 ## Scope
 
-The historical compact-model comparison with ngspice included a 0.089% deviation. Compare against the declared numerical tolerance. Repeatability within one backend and agreement between simulators are separate tests.
+<!-- facts:RustSpice -->
+The historical compact-model comparison reports a nonzero deviation from ngspice. Compare against the declared numerical tolerance. Repeatability within one backend and agreement between simulators are separate tests.
+<!-- /facts:RustSpice -->
 
 Report the numerical tolerance, solver, models and stimulus for each comparison.
 

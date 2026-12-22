@@ -9,7 +9,9 @@ Solve circuit operating points, transients and AC responses. Report the numerica
 
 ## Scope
 
-The historical compact-model comparison with ngspice included a 0.089% deviation. Compare against the declared numerical tolerance. Repeatability within one backend and agreement between simulators are separate tests.
+<!-- facts:RustSpice -->
+The historical compact-model comparison reports a nonzero deviation from ngspice. Compare against the declared numerical tolerance. Repeatability within one backend and agreement between simulators are separate tests.
+<!-- /facts:RustSpice -->
 
 ## Read the guides
 
