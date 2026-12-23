@@ -1,0 +1,19 @@
+version = 1
+
+# The kernel source and the compiled PTX have separate distribution checks.
+[[annotations]]
+path = [
+    ".gitignore", ".github/workflows/*", "Cargo.toml", "Cargo.lock", "rust-toolchain.toml",
+    "README.md", "NOTICE", "THIRD_PARTY_NOTICES.md", "crates/**/Cargo.toml", "crates/**/*.rs",
+    "docs/**/*.md", "docs/assets/*.svg", "docs/assets/*.gif", "crates/rustspice-py/tests/divider.py",
+    "crates/rustspice-py/tests/requirements.txt", "crates/rustspice-core/src/ihp-sg13g2.soa.toml",
+    "crates/rustspice-backend-cuda-simt/kernels/README.md",
+    "crates/rustspice-backend-cuda-simt/kernels/build_ptx.sh",
+    "crates/rustspice-backend-cuda-simt/kernels/gpu/.gitignore",
+    "crates/rustspice-backend-cuda-simt/kernels/gpu/Cargo.lock", "benchmarks/*.md",
+    "benchmarks/checks/**/*.py", "benchmarks/checks/**/*.md", "examples/ai4eda_opamp_sizing.py",
+    "third-party/inputs.csv",
+]
+precedence = "closest"
+SPDX-FileCopyrightText = "2026 RustEDA contributors"
+SPDX-License-Identifier = "Apache-2.0"

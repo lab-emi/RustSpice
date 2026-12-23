@@ -1,10 +1,11 @@
-//! Zero-Copy `DLPack` and `PyO3` Bridge for AI4EDA (`PyTorch` & Apple `MLX`).
+//! `DLPack` and `PyO3` bridge for differentiable circuit simulation.
 //!
 //! Exposes simulation waveforms, DC operating points, and Discrete Adjoint parameter
-//! gradients as zero-copy [`DLManagedTensor`] capsules implementing the standard Python
-//! `__dlpack__` and `__dlpack_device__` protocols.
+//! gradients through the Python `__dlpack__` and `__dlpack_device__` protocols.
+//! Each capsule owns a snapshot of the data. A consumer can use that snapshot
+//! without copying it again.
 
-use std::ffi::{c_void, CString};
+use std::ffi::c_void;
 use std::ptr;
 
 use pyo3::exceptions::PyRuntimeError;
@@ -117,9 +118,8 @@ pub fn into_dlpack_managed_tensor(mut data: Vec<f64>, shape: Vec<i64>) -> *mut D
     Box::into_raw(managed)
 }
 
-/// Python-visible Zero-Copy Tensor wrapper implementing `__dlpack__` and `__dlpack_device__`
-/// for direct zero-copy import into `torch.from_dlpack(...)` and `mlx.core`.
-#[pyclass]
+/// Python tensor wrapper implementing `__dlpack__` and `__dlpack_device__`.
+#[pyclass(from_py_object)]
 #[derive(Clone, Debug)]
 pub struct DlPackTensor {
     data: Vec<f64>,
@@ -154,7 +154,7 @@ impl DlPackTensor {
         (K_DL_CPU, 0)
     }
 
-    /// Exports a `PyCapsule` named `"dltensor"` holding a zero-copy `DLManagedTensor`.
+    /// Exports a `PyCapsule` named `"dltensor"` holding an owned snapshot.
     #[pyo3(signature = (stream=None))]
     pub fn __dlpack__<'py>(
         &self,
@@ -163,9 +163,9 @@ impl DlPackTensor {
     ) -> PyResult<Bound<'py, PyAny>> {
         let _ = stream;
         let ptr = into_dlpack_managed_tensor(self.data.clone(), self.shape.clone());
-        let name = CString::new("dltensor").unwrap();
+        // CPython borrows the name for the entire lifetime of the capsule.
         unsafe {
-            let cap_ptr = pyo3::ffi::PyCapsule_New(ptr as *mut c_void, name.as_ptr(), None);
+            let cap_ptr = pyo3::ffi::PyCapsule_New(ptr as *mut c_void, c"dltensor".as_ptr(), None);
             Bound::from_owned_ptr_or_err(py, cap_ptr)
         }
     }
@@ -205,7 +205,7 @@ impl PySimulator {
             .map_err(|e| PyRuntimeError::new_err(e.to_string()))
     }
 
-    /// Solves the DC Operating Point and returns a zero-copy [`DlPackTensor`] of the MNA solution.
+    /// Solves the DC operating point and moves the MNA solution into a [`DlPackTensor`].
     pub fn solve_dc_dlpack(&mut self) -> PyResult<DlPackTensor> {
         let res = self
             .inner
