@@ -2994,6 +2994,16 @@ fn cpu_model() -> String {
     legacy::cpu_model()
 }
 
+// Do not substitute the caller's repository for an unavailable build tree.
+// Portable benchmarks identify the binary through the separate build record.
+fn build_directory() -> Option<&'static Path> {
+    if option_env!("RUSTEDA_PORTABLE_BUILD") == Some("1") {
+        None
+    } else {
+        Some(Path::new(env!("CARGO_MANIFEST_DIR")))
+    }
+}
+
 fn git_info(dir: &Path) -> (Option<String>, Option<bool>) {
     let run = |args: &[&str]| {
         std::process::Command::new("git")
@@ -3357,13 +3367,13 @@ pub fn run_suite(mut args: SuiteArgs) -> i32 {
     let solvers_tested = solvers_run(&results);
     // the version of the BINARY under test: the repository of the directory this binary was compiled in (not the
     // corpus, which can live in any other repository), and the corpus repository on its own
-    let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
-    let (git, dirty, source_dir) = if manifest_dir.is_dir() {
-        let (g, d) = git_info(manifest_dir);
-        (g, d, Some(manifest_dir.display().to_string()))
-    } else {
-        (None, None, None)
-    };
+    let (git, dirty, source_dir) =
+        if let Some(manifest_dir) = build_directory().filter(|p| p.is_dir()) {
+            let (g, d) = git_info(manifest_dir);
+            (g, d, Some(manifest_dir.display().to_string()))
+        } else {
+            (None, None, None)
+        };
     let corpus = if args.families_only || !args.cases.is_dir() {
         None
     } else {

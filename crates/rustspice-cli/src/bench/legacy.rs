@@ -3311,7 +3311,7 @@ pub struct RsInfo {
     pub git: Option<String>,
     /// The source tree has uncommitted changes (null when unknown)
     pub git_dirty: Option<bool>,
-    /// Directory the git state was read from
+    /// Directory the git state was read from, empty for a portable build
     pub source_tree: String,
     pub build_profile: String,
 }
@@ -5186,7 +5186,8 @@ pub fn run(args: LegacyArgs) -> i32 {
     } else {
         Vec::new()
     };
-    let (git_head, git_dirty) = git_state(Path::new(env!("CARGO_MANIFEST_DIR")));
+    let source = super::build_directory();
+    let (git_head, git_dirty) = source.map(git_state).unwrap_or_default();
     let report = Report {
         schema: SCHEMA,
         tool: "rustspice bench-ngspice".to_string(),
@@ -5211,7 +5212,7 @@ pub fn run(args: LegacyArgs) -> i32 {
             version: env!("CARGO_PKG_VERSION").to_string(),
             git: git_head,
             git_dirty,
-            source_tree: env!("CARGO_MANIFEST_DIR").to_string(),
+            source_tree: source.map(|p| p.display().to_string()).unwrap_or_default(),
             build_profile: if debug_build { "debug" } else { "release" }.to_string(),
         },
         scope: ScopeInfo {

@@ -227,7 +227,13 @@ fn end_to_end_against_real_ngspice() {
     assert_eq!(v["schema"], 1);
     // ER-driver-14: the binary's own source tree and the corpus are reported apart (the old report took the git
     // state of the `--cases` directory for the version of the binary)
-    assert_eq!(v["rustspice"]["source_dir"], env!("CARGO_MANIFEST_DIR"));
+    if option_env!("RUSTEDA_PORTABLE_BUILD") == Some("1") {
+        for field in ["source_dir", "git", "dirty"] {
+            assert_eq!(v["rustspice"].get(field), Some(&Value::Null), "{field}");
+        }
+    } else {
+        assert_eq!(v["rustspice"]["source_dir"], env!("CARGO_MANIFEST_DIR"));
+    }
     assert_eq!(v["corpus"]["path"], cases.display().to_string());
     assert!(v["slower_than_ngspice"].is_array());
     let st = |id: &str| case(&v, id)["status"].as_str().unwrap().to_string();

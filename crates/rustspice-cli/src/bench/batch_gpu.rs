@@ -599,7 +599,7 @@ fn run_inner(
     }
 
     let load_end = loadavg();
-    let (head, dirty) = git_state(std::path::Path::new(env!("CARGO_MANIFEST_DIR")));
+    let (head, dirty) = super::build_directory().map(git_state).unwrap_or_default();
     let eff_threads = if threads > 0 {
         threads
     } else {
