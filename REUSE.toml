@@ -13,6 +13,25 @@ path = [
     "crates/rustspice-backend-cuda-simt/kernels/gpu/Cargo.lock", "benchmarks/*.md",
     "benchmarks/checks/**/*.py", "benchmarks/checks/**/*.md", "examples/ai4eda_opamp_sizing.py",
     "third-party/inputs.csv",
+    # Project test metadata, Rust harnesses, build configuration and archived changes to RustSpice.
+    "crates/rustspice-backend-cuda-simt/kernels/gpu/.cargo/config.toml",
+    "crates/rustspice-backend-cuda-simt/kernels/gpu/rust-toolchain.toml",
+    "benchmarks/cases/robustness/rob_hs_ff_empty_file.sp.meta",
+    "benchmarks/cases/robustness/rob_hs_ff_utf16_le_with_bom.sp.meta",
+    "benchmarks/cases/robustness/rob_hs_ff_whitespace_only.sp.meta",
+    "benchmarks/checks/untested_cli_surface/cap_cli_adjoint_api.rs",
+    "benchmarks/checks/untested_cli_surface/cap_cli_batch_pvt.rs",
+    "benchmarks/proposed-fixes/RC-faer-slow-proposal.patch",
+    "benchmarks/proposed-fixes/RC-faer-slow-proposal_amd_experimental.patch",
+    "benchmarks/proposed-fixes/RC-lu-pivot-proposal.patch",
+    "benchmarks/proposed-fixes/RC-newton-clamp-proposal.patch",
+    "benchmarks/proposed-fixes/RC-newton-limit-experimental_mos_limiter_simd.diff",
+    "benchmarks/proposed-fixes/RC-newton-limit-proposal.patch",
+    "benchmarks/proposed-fixes/RC-parser-silent-proposal.patch",
+    "benchmarks/proposed-fixes/RC-resource-budget-proposal.patch",
+    "benchmarks/proposed-fixes/RC-time-grid-proposal.patch",
+    "benchmarks/proposed-fixes/RC-time-grid-proposal_dc_exact_grid.patch",
+    "benchmarks/proposed-fixes/README.md",
 ]
 precedence = "closest"
 SPDX-FileCopyrightText = "2026 RustEDA contributors"
